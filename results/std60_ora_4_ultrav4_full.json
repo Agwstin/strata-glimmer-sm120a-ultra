@@ -1,0 +1,651 @@
+{
+  "tag": "ora_4_ultrav4_full",
+  "model": "ora-q8emb.gguf",
+  "env": {
+    "GLIMMER_TREE16": "1",
+    "GLIMMER_TREE_GAMMA": "0.92",
+    "GLIMMER_TREE_RHO": "0.80",
+    "GLIMMER_DEV_SUFFIX": "1",
+    "GLIMMER_DEV_SUFFIX_H": "0.35",
+    "GLIMMER_RAW592_MASK": "27"
+  },
+  "use_draft": true,
+  "load_s": 7.95,
+  "vram_gib": 11.95,
+  "cond_line": "[glimmer] cond_loop ready (pdl=1, tree16=1, tau0=1.75, tau=1.75, gamma=0.920, rho=0.800, dev_suf=1)",
+  "mean_tps": 176.53,
+  "med_tps": 154.63,
+  "std_tps": 62.98,
+  "p10_tps": 124.97,
+  "p90_tps": 271.33,
+  "mean_msr": 24.222,
+  "mean_emit": 4.29,
+  "by_cat": {
+    "code": {
+      "mean_tps": 140.77,
+      "med_tps": 138.44,
+      "mean_msr": 24.17,
+      "mean_emit": 3.411
+    },
+    "math": {
+      "mean_tps": 250.99,
+      "med_tps": 246.03,
+      "mean_msr": 24.07,
+      "mean_emit": 6.048
+    },
+    "prose": {
+      "mean_tps": 125.38,
+      "med_tps": 126.12,
+      "mean_msr": 24.156,
+      "mean_emit": 3.037
+    },
+    "refactor": {
+      "mean_tps": 188.99,
+      "med_tps": 174.52,
+      "mean_msr": 24.493,
+      "mean_emit": 4.665
+    }
+  },
+  "rows": [
+    {
+      "cat": "code",
+      "name": "py_lru_ttl",
+      "n_tok": 384,
+      "rounds": 101,
+      "ms_r": 24.17,
+      "tok_s": 156.89,
+      "emit": 3.802,
+      "hash": "8de80ded4a"
+    },
+    {
+      "cat": "code",
+      "name": "cpp_dijkstra",
+      "n_tok": 384,
+      "rounds": 117,
+      "ms_r": 24.132,
+      "tok_s": 135.65,
+      "emit": 3.282,
+      "hash": "21da5c2207"
+    },
+    {
+      "cat": "code",
+      "name": "py_btree",
+      "n_tok": 384,
+      "rounds": 117,
+      "ms_r": 24.229,
+      "tok_s": 135.11,
+      "emit": 3.282,
+      "hash": "088722d13c"
+    },
+    {
+      "cat": "code",
+      "name": "rs_spsc_ring",
+      "n_tok": 384,
+      "rounds": 110,
+      "ms_r": 24.114,
+      "tok_s": 144.39,
+      "emit": 3.491,
+      "hash": "87cc38bab6"
+    },
+    {
+      "cat": "code",
+      "name": "py_trie_auto",
+      "n_tok": 384,
+      "rounds": 113,
+      "ms_r": 24.23,
+      "tok_s": 139.89,
+      "emit": 3.398,
+      "hash": "cd88625a76"
+    },
+    {
+      "cat": "code",
+      "name": "cpp_arena",
+      "n_tok": 384,
+      "rounds": 136,
+      "ms_r": 24.282,
+      "tok_s": 115.98,
+      "emit": 2.824,
+      "hash": "99fa3e1978"
+    },
+    {
+      "cat": "code",
+      "name": "ts_rate_limit",
+      "n_tok": 384,
+      "rounds": 112,
+      "ms_r": 24.068,
+      "tok_s": 142.08,
+      "emit": 3.429,
+      "hash": "e05651d41f"
+    },
+    {
+      "cat": "code",
+      "name": "py_topo_kahn",
+      "n_tok": 384,
+      "rounds": 121,
+      "ms_r": 24.191,
+      "tok_s": 130.85,
+      "emit": 3.174,
+      "hash": "f21cb38398"
+    },
+    {
+      "cat": "code",
+      "name": "go_worker_pool",
+      "n_tok": 384,
+      "rounds": 119,
+      "ms_r": 24.271,
+      "tok_s": 132.61,
+      "emit": 3.227,
+      "hash": "1801bf3195"
+    },
+    {
+      "cat": "code",
+      "name": "py_aho_corasick",
+      "n_tok": 384,
+      "rounds": 114,
+      "ms_r": 24.269,
+      "tok_s": 138.44,
+      "emit": 3.368,
+      "hash": "fbafce0002"
+    },
+    {
+      "cat": "code",
+      "name": "cpp_segtree",
+      "n_tok": 384,
+      "rounds": 115,
+      "ms_r": 24.213,
+      "tok_s": 137.55,
+      "emit": 3.339,
+      "hash": "ebe84191a8"
+    },
+    {
+      "cat": "code",
+      "name": "py_consistent_hash",
+      "n_tok": 384,
+      "rounds": 124,
+      "ms_r": 24.096,
+      "tok_s": 128.18,
+      "emit": 3.097,
+      "hash": "f9e20bc753"
+    },
+    {
+      "cat": "code",
+      "name": "sql_rolling_p95",
+      "n_tok": 384,
+      "rounds": 97,
+      "ms_r": 24.09,
+      "tok_s": 163.91,
+      "emit": 3.959,
+      "hash": "a4a51d2b1c"
+    },
+    {
+      "cat": "code",
+      "name": "rs_merkle",
+      "n_tok": 384,
+      "rounds": 110,
+      "ms_r": 24.075,
+      "tok_s": 144.62,
+      "emit": 3.491,
+      "hash": "45d010dc95"
+    },
+    {
+      "cat": "code",
+      "name": "py_mini_json",
+      "n_tok": 384,
+      "rounds": 96,
+      "ms_r": 24.123,
+      "tok_s": 165.38,
+      "emit": 4.0,
+      "hash": "93a3c49eba"
+    },
+    {
+      "cat": "math",
+      "name": "prime_recip",
+      "n_tok": 384,
+      "rounds": 77,
+      "ms_r": 23.997,
+      "tok_s": 207.28,
+      "emit": 4.987,
+      "hash": "af58aeece5"
+    },
+    {
+      "cat": "math",
+      "name": "coupon_var",
+      "n_tok": 384,
+      "rounds": 53,
+      "ms_r": 23.78,
+      "tok_s": 303.89,
+      "emit": 7.245,
+      "hash": "b1bccd9a2e"
+    },
+    {
+      "cat": "math",
+      "name": "eigen_sym",
+      "n_tok": 384,
+      "rounds": 85,
+      "ms_r": 24.021,
+      "tok_s": 187.58,
+      "emit": 4.518,
+      "hash": "5f6172476a"
+    },
+    {
+      "cat": "math",
+      "name": "catalan_gf",
+      "n_tok": 384,
+      "rounds": 88,
+      "ms_r": 24.089,
+      "tok_s": 180.68,
+      "emit": 4.364,
+      "hash": "b379445009"
+    },
+    {
+      "cat": "math",
+      "name": "am_gm_ind",
+      "n_tok": 384,
+      "rounds": 61,
+      "ms_r": 23.802,
+      "tok_s": 263.79,
+      "emit": 6.295,
+      "hash": "6a1c0db526"
+    },
+    {
+      "cat": "math",
+      "name": "basel_fourier",
+      "n_tok": 384,
+      "rounds": 53,
+      "ms_r": 23.907,
+      "tok_s": 302.27,
+      "emit": 7.245,
+      "hash": "689c2a9b42"
+    },
+    {
+      "cat": "math",
+      "name": "bayes_screen",
+      "n_tok": 384,
+      "rounds": 47,
+      "ms_r": 23.83,
+      "tok_s": 341.97,
+      "emit": 8.17,
+      "hash": "01aa3acaea"
+    },
+    {
+      "cat": "math",
+      "name": "markov_absorb",
+      "n_tok": 384,
+      "rounds": 59,
+      "ms_r": 23.925,
+      "tok_s": 271.33,
+      "emit": 6.508,
+      "hash": "0fa6a0fbd1"
+    },
+    {
+      "cat": "math",
+      "name": "lagrange_box",
+      "n_tok": 384,
+      "rounds": 63,
+      "ms_r": 24.231,
+      "tok_s": 250.89,
+      "emit": 6.095,
+      "hash": "a5494cc4ed"
+    },
+    {
+      "cat": "math",
+      "name": "fermat_euler",
+      "n_tok": 384,
+      "rounds": 71,
+      "ms_r": 25.66,
+      "tok_s": 210.23,
+      "emit": 5.408,
+      "hash": "853a4dccb2"
+    },
+    {
+      "cat": "math",
+      "name": "stirling_approx",
+      "n_tok": 384,
+      "rounds": 65,
+      "ms_r": 23.949,
+      "tok_s": 246.03,
+      "emit": 5.908,
+      "hash": "b817a39430"
+    },
+    {
+      "cat": "math",
+      "name": "convex_jensen",
+      "n_tok": 384,
+      "rounds": 67,
+      "ms_r": 23.864,
+      "tok_s": 239.54,
+      "emit": 5.731,
+      "hash": "af7482bbdb"
+    },
+    {
+      "cat": "math",
+      "name": "linear_recur",
+      "n_tok": 384,
+      "rounds": 44,
+      "ms_r": 23.902,
+      "tok_s": 364.17,
+      "emit": 8.727,
+      "hash": "71882f2062"
+    },
+    {
+      "cat": "math",
+      "name": "svd_eckart",
+      "n_tok": 384,
+      "rounds": 69,
+      "ms_r": 23.997,
+      "tok_s": 231.31,
+      "emit": 5.565,
+      "hash": "ff32f5aaa3"
+    },
+    {
+      "cat": "math",
+      "name": "poisson_thin",
+      "n_tok": 384,
+      "rounds": 97,
+      "ms_r": 24.093,
+      "tok_s": 163.88,
+      "emit": 3.959,
+      "hash": "5b06046ac2"
+    },
+    {
+      "cat": "prose",
+      "name": "raft_part",
+      "n_tok": 384,
+      "rounds": 126,
+      "ms_r": 24.074,
+      "tok_s": 126.26,
+      "emit": 3.048,
+      "hash": "8107a1862f"
+    },
+    {
+      "cat": "prose",
+      "name": "rope_swa",
+      "n_tok": 384,
+      "rounds": 126,
+      "ms_r": 24.101,
+      "tok_s": 126.12,
+      "emit": 3.048,
+      "hash": "127302b4d0"
+    },
+    {
+      "cat": "prose",
+      "name": "tcp_bbr",
+      "n_tok": 384,
+      "rounds": 134,
+      "ms_r": 24.171,
+      "tok_s": 118.25,
+      "emit": 2.866,
+      "hash": "ef6a6b8d5c"
+    },
+    {
+      "cat": "prose",
+      "name": "pg_mvcc",
+      "n_tok": 384,
+      "rounds": 128,
+      "ms_r": 24.177,
+      "tok_s": 123.76,
+      "emit": 3.0,
+      "hash": "d62096ed84"
+    },
+    {
+      "cat": "prose",
+      "name": "lsm_vs_btree",
+      "n_tok": 384,
+      "rounds": 126,
+      "ms_r": 24.137,
+      "tok_s": 125.93,
+      "emit": 3.048,
+      "hash": "aa31012383"
+    },
+    {
+      "cat": "prose",
+      "name": "cpu_spectre",
+      "n_tok": 384,
+      "rounds": 118,
+      "ms_r": 24.128,
+      "tok_s": 134.52,
+      "emit": 3.254,
+      "hash": "ca48af9a8b"
+    },
+    {
+      "cat": "prose",
+      "name": "tls_handshake",
+      "n_tok": 384,
+      "rounds": 121,
+      "ms_r": 24.59,
+      "tok_s": 128.72,
+      "emit": 3.174,
+      "hash": "fe4fe91d0e"
+    },
+    {
+      "cat": "prose",
+      "name": "gpu_occupancy",
+      "n_tok": 384,
+      "rounds": 127,
+      "ms_r": 24.131,
+      "tok_s": 124.97,
+      "emit": 3.024,
+      "hash": "a7c4bf231a"
+    },
+    {
+      "cat": "prose",
+      "name": "cap_pacelc",
+      "n_tok": 384,
+      "rounds": 139,
+      "ms_r": 24.15,
+      "tok_s": 114.09,
+      "emit": 2.763,
+      "hash": "ec5c6c036d"
+    },
+    {
+      "cat": "prose",
+      "name": "gc_generational",
+      "n_tok": 384,
+      "rounds": 139,
+      "ms_r": 24.117,
+      "tok_s": 114.25,
+      "emit": 2.763,
+      "hash": "7bb54c4171"
+    },
+    {
+      "cat": "prose",
+      "name": "zero_trust",
+      "n_tok": 384,
+      "rounds": 122,
+      "ms_r": 24.088,
+      "tok_s": 130.33,
+      "emit": 3.148,
+      "hash": "78c6f8d3bb"
+    },
+    {
+      "cat": "prose",
+      "name": "http3_quic",
+      "n_tok": 384,
+      "rounds": 122,
+      "ms_r": 24.146,
+      "tok_s": 130.01,
+      "emit": 3.148,
+      "hash": "6ca6300d50"
+    },
+    {
+      "cat": "prose",
+      "name": "quant_errors",
+      "n_tok": 384,
+      "rounds": 138,
+      "ms_r": 24.104,
+      "tok_s": 115.14,
+      "emit": 2.783,
+      "hash": "baf4121c20"
+    },
+    {
+      "cat": "prose",
+      "name": "linux_epoll",
+      "n_tok": 384,
+      "rounds": 122,
+      "ms_r": 24.14,
+      "tok_s": 130.05,
+      "emit": 3.148,
+      "hash": "cfb17fee7e"
+    },
+    {
+      "cat": "prose",
+      "name": "spec_decode",
+      "n_tok": 384,
+      "rounds": 115,
+      "ms_r": 24.084,
+      "tok_s": 138.28,
+      "emit": 3.339,
+      "hash": "b577f2ff47"
+    },
+    {
+      "cat": "refactor",
+      "name": "orders_py",
+      "n_tok": 384,
+      "rounds": 76,
+      "ms_r": 23.983,
+      "tok_s": 210.12,
+      "emit": 5.053,
+      "hash": "b142e5a9e1"
+    },
+    {
+      "cat": "refactor",
+      "name": "config_ts",
+      "n_tok": 384,
+      "rounds": 90,
+      "ms_r": 24.197,
+      "tok_s": 175.87,
+      "emit": 4.267,
+      "hash": "17d3e76e7f"
+    },
+    {
+      "cat": "refactor",
+      "name": "sql_cte",
+      "n_tok": 384,
+      "rounds": 102,
+      "ms_r": 24.783,
+      "tok_s": 151.51,
+      "emit": 3.765,
+      "hash": "adc37b8681"
+    },
+    {
+      "cat": "refactor",
+      "name": "json_logs",
+      "n_tok": 384,
+      "rounds": 42,
+      "ms_r": 26.359,
+      "tok_s": 345.96,
+      "emit": 9.143,
+      "hash": "1056cc61a0"
+    },
+    {
+      "cat": "refactor",
+      "name": "cpp_raii",
+      "n_tok": 384,
+      "rounds": 104,
+      "ms_r": 24.167,
+      "tok_s": 152.38,
+      "emit": 3.692,
+      "hash": "148ed2ec8a"
+    },
+    {
+      "cat": "refactor",
+      "name": "py_dataclass",
+      "n_tok": 384,
+      "rounds": 79,
+      "ms_r": 24.712,
+      "tok_s": 196.19,
+      "emit": 4.861,
+      "hash": "6a53e23f8f"
+    },
+    {
+      "cat": "refactor",
+      "name": "yaml_k8s",
+      "n_tok": 384,
+      "rounds": 100,
+      "ms_r": 24.138,
+      "tok_s": 158.67,
+      "emit": 3.84,
+      "hash": "0706acfcab"
+    },
+    {
+      "cat": "refactor",
+      "name": "js_async",
+      "n_tok": 384,
+      "rounds": 101,
+      "ms_r": 24.128,
+      "tok_s": 157.17,
+      "emit": 3.802,
+      "hash": "1bf77b064f"
+    },
+    {
+      "cat": "refactor",
+      "name": "csv_to_schema",
+      "n_tok": 384,
+      "rounds": 59,
+      "ms_r": 24.834,
+      "tok_s": 261.39,
+      "emit": 6.508,
+      "hash": "1f7c53043b"
+    },
+    {
+      "cat": "refactor",
+      "name": "py_cli_arg",
+      "n_tok": 384,
+      "rounds": 91,
+      "ms_r": 24.116,
+      "tok_s": 174.52,
+      "emit": 4.22,
+      "hash": "7cc32130d2"
+    },
+    {
+      "cat": "refactor",
+      "name": "rust_error",
+      "n_tok": 384,
+      "rounds": 82,
+      "ms_r": 24.559,
+      "tok_s": 190.19,
+      "emit": 4.683,
+      "hash": "3b593afd1e"
+    },
+    {
+      "cat": "refactor",
+      "name": "sql_migration",
+      "n_tok": 384,
+      "rounds": 115,
+      "ms_r": 24.149,
+      "tok_s": 137.91,
+      "emit": 3.339,
+      "hash": "bb81a99756"
+    },
+    {
+      "cat": "refactor",
+      "name": "openapi_clean",
+      "n_tok": 384,
+      "rounds": 95,
+      "ms_r": 24.602,
+      "tok_s": 163.87,
+      "emit": 4.042,
+      "hash": "372d5ead9f"
+    },
+    {
+      "cat": "refactor",
+      "name": "py_retry_dec",
+      "n_tok": 384,
+      "rounds": 83,
+      "ms_r": 24.034,
+      "tok_s": 192.0,
+      "emit": 4.627,
+      "hash": "4644964997"
+    },
+    {
+      "cat": "refactor",
+      "name": "bash_to_py",
+      "n_tok": 384,
+      "rounds": 93,
+      "ms_r": 24.64,
+      "tok_s": 167.14,
+      "emit": 4.129,
+      "hash": "669b1289ae"
+    }
+  ]
+}

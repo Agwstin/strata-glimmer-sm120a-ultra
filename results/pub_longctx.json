@@ -1,0 +1,57 @@
+{
+  "model": "uncensored-rco-q8emb.gguf",
+  "vram_init_gib": 11.93,
+  "rows": [
+    {
+      "label": "32k",
+      "prompt_tokens": 36085,
+      "pp_s": 7.97,
+      "pp_tok_s": 4527.9,
+      "dec_tok_s": 262.2,
+      "ms_r": 32.41,
+      "gen_tokens": 103,
+      "needles_found": 3,
+      "needles_total": 3,
+      "want": [
+        "cobalt-419",
+        "amber-802",
+        "cedar-655"
+      ],
+      "answer_tail": "cobalt-419, amber-802, cedar-655"
+    },
+    {
+      "label": "128k",
+      "prompt_tokens": 130560,
+      "pp_s": 41.21,
+      "pp_tok_s": 3168.4,
+      "dec_tok_s": 148.2,
+      "ms_r": 44.98,
+      "gen_tokens": 81,
+      "needles_found": 3,
+      "needles_total": 3,
+      "want": [
+        "blue-238",
+        "silver-971",
+        "maple-583"
+      ],
+      "answer_tail": "blue-238, silver-971, maple-583"
+    },
+    {
+      "label": "200k",
+      "prompt_tokens": 199986,
+      "pp_s": 75.3,
+      "pp_tok_s": 2655.7,
+      "dec_tok_s": 136.6,
+      "ms_r": 53.06,
+      "gen_tokens": 88,
+      "needles_found": 3,
+      "needles_total": 3,
+      "want": [
+        "amber-419",
+        "cobalt-862",
+        "cedar-507"
+      ],
+      "answer_tail": "amber-419, cobalt-862, cedar-507"
+    }
+  ]
+}

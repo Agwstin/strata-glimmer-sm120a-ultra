@@ -1,0 +1,123 @@
+\documentclass[11pt,twocolumn]{article}
+\usepackage[margin=0.8in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+
+\title{\textbf{Zero-VRAM Speculative Tree Verification and SM120a Micro-Kernel Co-Design for 30B Local LLM Inference}}
+\author{Agustin \\ \texttt{Local Systems Research --- Built on MIT-Licensed Strata Glimmer}}
+\date{December 23, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Local inference of 30B-parameter language models on a single 16\,GB consumer GPU is bounded simultaneously by VRAM capacity and low-bit weight dequantization throughput. Starting from an unmodified \texttt{strata-glimmer} (v0.1.91) baseline running DFlash-2 linear speculative decoding at 161.5--168.9\,tok/s (2.48--2.65$\times$ over 63.8--65.0\,tok/s autoregressive $T{=}1$), we present \textbf{SM120a Ultra v4}: a co-designed system combining lazy best-first 16-node predecessor-conditioned tree verification inside CUDA 13 conditional \texttt{While} graphs, bit-exact FP32 attention parity, and zero-persistent-register bank-conflict-free \texttt{Raw-592} \texttt{cp.async.ca} activation staging. On a single RTX 5070 Ti 16\,GB (Blackwell \texttt{sm\_120a}), Ultra v4 reaches \textbf{244.4--252.6\,tok/s} (peaks of 339\,tok/s math and 314\,tok/s refactoring; \textbf{3.76$\times$--3.96$\times$} over $T{=}1$ and \textbf{+49.6\%--+51.3\%} over stock Strata) while \emph{reducing} VRAM by 0.86\,GiB (12.81 $\rightarrow$ 11.95\,GiB) at 512K max context. Across a 60-prompt held-out multi-domain benchmark (480 runs), Ultra v4 improves throughput by \textbf{+26.19\%} (57/60 wins, $p{=}2.32{\times}10^{-10}$) on an abliterated GSQ-RCO model and \textbf{+25.58\%} (\textbf{60/60 wins}, $p{=}1.63{\times}10^{-11}$) on a 3.1\,bpw model. We also report negative results, including how held-out validation caught dev-set overfitting in tree calibration heuristics and why SM120a integer scale folding regresses performance.
+\end{abstract}
+
+\section{Introduction}
+Low-bit quantization (2--3.5\,bpw) enables 30B-parameter models such as Muse Glimmer 1.5 30B to fit inside 16\,GB consumer GPUs alongside 512K-token mixed-precision KV caches (\texttt{NVFP4} global + \texttt{Q8\_0} sliding-window attention). However, autoregressive decoding ($T{=}1$) remains memory-bandwidth limited at $\approx 64$\,tok/s on an 896\,GB/s GDDR7 RTX 5070 Ti. Block-diffusion speculative decoding (DFlash-2) lifts throughput to 161.5--168.9\,tok/s in stock \texttt{strata-glimmer}, but leaves two large efficiency gaps:
+\begin{enumerate}
+    \item \textbf{Latent Draft Capacity:} Offline analysis shows that on 78--95\% of first-token linear verification misses, the target's exact argmax token is already present in DFlash-2's Top-16 candidate pool. Linear chain extraction discards this capacity.
+    \item \textbf{SM120a Dequantization \& Staging Overhead:} At $T{=}16$, quantized IQ GEMMs are limited by instruction issue and unaligned 36-byte \texttt{Q81Block} staging rather than DRAM bandwidth, taking 30.7--31.1\,ms/round against an 11.4--13.3\,ms weight-read floor.
+\end{enumerate}
+
+We close both gaps simultaneously at \textbf{zero extra VRAM} without altering model weights or output quality.
+
+\section{System Architecture}
+
+\subsection{Lazy Best-First 16-Node Tree Builder}
+Given a single DFlash-2 forward pass producing Top-16 candidate logits and selector gates for positions $r \in \{0,\dots,14\}$, a naive lattice constructs all $15 \times 16^2 = 3{,}840$ parent-child edges. Instead, our single-block CUDA kernel \texttt{k\_dflash\_selector\_tree16} maintains a 240-entry frontier in shared memory and iteratively expands only the highest-probability popped node $u$ for 15 steps:
+\begin{equation}
+    L(u \cdot j) = L(u) + \log \operatorname{softmax}_j\!\left(\frac{s^{\text{base}}_{r,j} + \langle \mathbf{p}_{\text{tok}(u)} \odot \mathbf{g}_r, \mathbf{q}_j \rangle}{\tau}\right),
+\end{equation}
+with $\tau{=}1.75$ (default), evaluating exactly $15 \times 16 = 240$ predecessor-conditioned edges (15$\times$ fewer than full lattice construction) in $\approx 15\,\mu\text{s}$. Stop tokens (\texttt{EOS}/\texttt{EOT}) are pruned from expansion, and the resulting tree satisfies topological ordering ($\text{parent}[n] < n$), encoded as 16-bit ancestor masks \texttt{d\_tree\_mask[16]} and logical depths \texttt{d\_tree\_depth[16]}.
+
+\subsection{In-Graph Verification, Compaction, and Bit-Exact Parity}
+Verification runs at fixed $T{=}16$ inside a CUDA 13 \texttt{cudaGraphCondTypeWhile} loop with zero host syncs per round. \texttt{k\_cond\_verify\_and\_publish\_tree16} walks \texttt{tree\_parent[0..15]} against target argmax outputs, publishes verified tokens via system-fenced mapped memory, and compacts only the winning path in-place across all 52 layers' mixed-precision KV caches (\texttt{k\_compact\_tree\_kv}) and DFlash taps (\texttt{k\_compact\_tree\_taps}).
+
+\paragraph{Bit-Exact Parity Fix.} Forced-chain parity testing (\texttt{parent[i]=i-1}) initially matched linear verification on only 4/6 prompts. Inspection of \texttt{k\_gqa16\_splitk\_tc} revealed that the unmasked fast path accumulated \texttt{suA += pa0 + pa1} whereas the tree-masked branch accumulated sequentially \texttt{(suA + pa0) + pa1}, inducing 1-ULP FP32 tie flips. Aligning the masked reduction order achieved \textbf{6/6 (1,536/1,536 tokens) bit-exact parity} at $+0.08$\,ms/round overhead.
+
+\subsection{SM120a Micro-Kernels and Raw-592 Staging}
+Building on Ultra v1's PDL sibling projection overlap and codeword-ownership IQ decoding, Ultra v4 introduces:
+\begin{itemize}
+    \item \textbf{Zero-Persistent-Register \texttt{Raw-592 cp.async.ca}:} \texttt{Q81Block} (36\,B) prevents direct 16\,B async copies when packed tightly. Staging raw $16 \times 576$\,B rows into shared memory with stride 592\,B ($148 \equiv 20 \pmod{32}$, zero bank conflicts) while computing $(tk, \text{seg})$ via exact magic multiplication $tk = (\text{idx} \cdot 1821) \gg 16$ eliminates 12 persistent loop registers (95 $\rightarrow$ 80 regs, preserving 3 CTAs/SM) with $0.0$ numerical error. Enabled via bitmask \texttt{GLIMMER\_RAW592\_MASK=27} (\texttt{IQ3\_S}, \texttt{IQ3\_XXS}, \texttt{IQ2\_XS}, \texttt{IQ2\_S}), it wins \textbf{60/60} held-out prompts ($-0.35$\,ms/r on \texttt{unc}, $-0.50$\,ms/r on \texttt{ora}).
+    \item \textbf{Draft Pass & Wide $T{=}32$ Kernels:} Eliminated $5 \times 359$\,KB \texttt{cudaMemcpyAsync} calls per round in the draft FFN, added \texttt{pdl::SiblingScope} for Q6\_K draft V projections, enabled 16 attention splits for 70-SM GPUs, and added single-pass $\langle 2,4 \rangle$ BM=32 $T{=}17..32$ IQ kernels ($40.54 \rightarrow 33.82$\,ms, $-16.6\%$).
+\end{itemize}
+
+\section{Evaluation}
+
+\subsection{5-Stage System Progression (RTX 5070 Ti 16\,GB)}
+Table~\ref{tab:ladder} reports 3-rep median throughput across the 4-prompt \texttt{bench.py} suite (512 tokens, \texttt{low} effort, greedy $T{=}0$, \texttt{ok=True}, \texttt{rep\_same=True}).
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Stage & \multicolumn{2}{c}{\texttt{ora-q8emb}} & \multicolumn{2}{c}{\texttt{uncensored-rco}} & VRAM \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+ & tok/s & ms/r & tok/s & ms/r & (GiB) \\
+\midrule
+0. AR $T{=}1$ (no draft) & 63.8 & 15.58 & 65.0 & 15.27 & 10.12 \\
+1. Stock Strata 0.1.91 & 168.9 & 31.09 & 161.5 & 30.65 & 12.81 \\
+2. Ultra v1 (SM120a+PDL) & 216.5 & 24.33 & 206.2 & 24.02 & 11.95 \\
+3. Ultra v3 (+Tree-16 v1) & 253.9 & 24.85 & 235.9 & 23.91 & 11.95 \\
+\textbf{4. Ultra v4 (Live)} & \textbf{252.6} & \textbf{24.52} & \textbf{244.4} & \textbf{23.62} & \textbf{11.95} \\
+\bottomrule
+\end{tabular}
+\caption{5-stage progression ladder (3-rep medians, 512\,tok, \texttt{low} effort). Ultra v4 reaches 3.96$\times$ (\texttt{ora}, peak 339\,tok/s math) and 3.76$\times$ (\texttt{unc}, peak 314\,tok/s refactor) over $T{=}1$ with $-0.86$\,GiB VRAM vs stock.}
+\label{tab:ladder}
+\end{table}
+
+\subsection{60-Prompt Held-Out Multi-Domain Ablation}
+Table~\ref{tab:std60} reports paired 10,000-resample bootstrap 95\% CIs and two-sided Wilcoxon signed-rank $p$-values across 60 held-out prompts (15 Code, 15 Math, 15 Prose, 15 Refactor; \texttt{medium} effort, 384\,tok).
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Config (60 prompts) & Mean & ms/r & $\Delta$ vs Lin & Wins & $p$-val \\
+\midrule
+\texttt{unc} Linear & 150.1 & 25.30 & --- & --- & --- \\
+\texttt{unc} + Raw-592 & 152.2 & 24.95 & +1.41\% & 60/60 & $1.6\text{e-}11$ \\
+\textbf{\texttt{unc} Ultra v4} & \textbf{189.4} & \textbf{24.93} & \textbf{+26.19\%} & \textbf{57/60} & $2.3\text{e-}10$ \\
+\texttt{unc} + $\gamma/\rho$ + DSuf* & 181.2 & 24.91 & +20.72\% & 57/60 & $3.4\text{e-}10$ \\
+\midrule
+\texttt{ora} Linear & 140.7 & 24.97 & --- & --- & --- \\
+\textbf{\texttt{ora} Ultra v4} & \textbf{176.7} & \textbf{24.21} & \textbf{+25.58\%} & \textbf{60/60} & $1.6\text{e-}11$ \\
+\texttt{ora} + $\gamma/\rho$ + DSuf* & 176.5 & 24.22 & +25.49\% & 59/60 & $1.7\text{e-}11$ \\
+\bottomrule
+\end{tabular}
+\caption{60-prompt held-out ablation. *Demoted to opt-in after held-out validation showed $-4.34\%$ ($p{=}0.003$) regression vs pure Tree-16 on \texttt{unc}.}
+\label{tab:std60}
+\end{table}
+
+\subsection{Long-Context Needle Retrieval (32K--200K)}
+With elastic KV + segmented FP16 KV staging, Ultra v4 achieves \textbf{3/3 exact needle retrieval} across all tested lengths on 16\,GB VRAM (11.93\,GiB init):
+32K (36,083\,tok): 4,528\,tok/s prefill, 262.2\,tok/s decode;
+128K (130,560\,tok): 3,168\,tok/s prefill, 148.2\,tok/s decode;
+200K (199,986\,tok): 2,656\,tok/s prefill, 136.6\,tok/s decode.
+
+\section{Negative Results \& Lessons Learned}
+\begin{enumerate}
+    \item \textbf{Held-out validation prevents heuristic overfitting:} Missing-mass discounts ($\gamma{=}0.92, \rho{=}0.80$) and a zero-VRAM 6-gram device suffix index aliased into \texttt{w.taps} gained $+3.5\%$ on our 16-prompt dev suite but lost $-4.34\%$ ($p{=}0.003$) on 60 held-out prompts.
+    \item \textbf{Blackwell \texttt{IMAD} vs \texttt{FMA}:} Folding \texttt{IQ2\_S} 4-bit scales into INT32 \texttt{IMAD} kept 79 regs yet lost 10.6--15.6\% against FP32 \texttt{fmaf}.
+    \item \textbf{SwiGLU block sparsity is 0\% at $T{=}16$:} Union sparsity across 32-column Q8\_1 blocks measured exactly 0.0\% across all 52 layers.
+\end{enumerate}
+
+\section{Conclusion}
+Co-designing lazy 240-edge speculative tree verification, bit-exact FP32 masked attention, and zero-persistent-register SM120a \texttt{Raw-592} micro-kernels lifts 30B local inference on an RTX 5070 Ti 16\,GB from 64\,tok/s ($T{=}1$) and 161--169\,tok/s (stock Strata + DFlash-2) to \textbf{244--253\,tok/s} (peaks $>330$\,tok/s) at 11.93--11.95\,GiB VRAM with 512K context.
+
+\begin{thebibliography}{9}
+\bibitem{specinfer} X. Miao et al., ``SpecInfer: Accelerating Large Language Model Serving with Tree-based Speculative Inference and Verification,'' ASPLOS 2024.
+\bibitem{dflash} DFlash-2: Single-Pass Block Diffusion Speculative Decoding, arXiv:2602.06036, 2026.
+\bibitem{ddtree} DDTree: Diffusion Draft Tree Verification, arXiv:2604.12989, 2026.
+\bibitem{graft} GRAFT: Parent-Child Compatibility Scoring for Diffusion Draft Trees, arXiv:2608.20375, 2026.
+\bibitem{strata} Niko1221 and contributors, ``Strata: Native CUDA Inference Engine,'' MIT License, \url{https://github.com/Niko1221/Strata}.
+\end{thebibliography}
+
+\end{document}

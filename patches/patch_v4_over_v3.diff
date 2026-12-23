@@ -1,0 +1,1461 @@
+diff --git "a/D:\\LLM\\Muse5070\\sources\\strata-v3\\engine\\src\\glimmer/glimmer_cond_loop.cuh" "b/D:\\LLM\\Muse5070\\sources\\strata-v4\\engine\\src\\glimmer/glimmer_cond_loop.cuh"
+index 51c0f79..4109e10 100644
+--- "a/D:\\LLM\\Muse5070\\sources\\strata-v3\\engine\\src\\glimmer/glimmer_cond_loop.cuh"
++++ "b/D:\\LLM\\Muse5070\\sources\\strata-v4\\engine\\src\\glimmer/glimmer_cond_loop.cuh"
+@@ -53,6 +53,122 @@ inline bool draft_ring_cap_valid(int draft_kv_ring_cap, int draft_sw_win, int ma
+     return draft_kv_ring_cap >= draft_sw_win + kMinDraftRingHeadroom;
+ }
+ 
++// Zero-VRAM Device-Side 4-Gram Suffix Index aliased inside unused decode tail of w.taps (+64*5*H).
++// ~1.06 MiB total; updated inside k_cond_verify_and_publish_tree16 and queried inside k_dflash_selector_tree16.
++struct alignas(256) DevSuffixState {
++    static constexpr uint32_t kSets = 16384u;
++    static constexpr uint32_t kSetMask = kSets - 1u;
++    static constexpr uint32_t kWays = 4u;
++    static constexpr uint32_t kHistCap = 131072u;
++    static constexpr uint32_t kHistMask = kHistCap - 1u;
++    static constexpr uint64_t kEmptyEntry = 0xFFFFFFFFFFFFFFFFull;
++
++    uint64_t table_entry[kSets * kWays]; // (uint64_t(tag) << 32) | uint32_t(pos)
++    uint32_t table_rr[kSets];            // round-robin insertion cursor per set
++    int32_t  hist[kHistCap];             // ring buffer of recent prompt + generated tokens
++    int32_t  hist_len;                   // total logical tokens committed to hist
++};
++
++__device__ __forceinline__ uint64_t dev_suf_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
++    uint64_t h = (static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9E3779B97F4A7C15ull) ^
++                 (static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xBF58476D1CE4E5B9ull) ^
++                 (static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x94D049BB133111EBull) ^
++                 (static_cast<uint64_t>(static_cast<uint32_t>(d)) * 0xD6E8FEB86659FD93ull);
++    h ^= h >> 30;
++    h *= 0xBF58476D1CE4E5B9ull;
++    h ^= h >> 27;
++    h *= 0x94D049BB133111EBull;
++    h ^= h >> 31;
++    return h;
++}
++
++__device__ __forceinline__ void dev_suf_append_one(DevSuffixState* st, int32_t tok) {
++    const int32_t p = st->hist_len;
++    st->hist[static_cast<uint32_t>(p) & DevSuffixState::kHistMask] = tok;
++    st->hist_len = p + 1;
++    if (p >= 3) {
++        const int32_t t0 = st->hist[static_cast<uint32_t>(p - 3) & DevSuffixState::kHistMask];
++        const int32_t t1 = st->hist[static_cast<uint32_t>(p - 2) & DevSuffixState::kHistMask];
++        const int32_t t2 = st->hist[static_cast<uint32_t>(p - 1) & DevSuffixState::kHistMask];
++        const uint64_t h = dev_suf_hash4(t0, t1, t2, tok);
++        const uint32_t set = static_cast<uint32_t>(h) & DevSuffixState::kSetMask;
++        const uint32_t tag = static_cast<uint32_t>(h >> 32);
++        const uint32_t way = st->table_rr[set] & (DevSuffixState::kWays - 1u);
++        st->table_rr[set] = way + 1u;
++        st->table_entry[set * DevSuffixState::kWays + way] =
++            (static_cast<uint64_t>(tag) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(p));
++    }
++}
++
++__global__ void __launch_bounds__(256) k_dev_suffix_clear(DevSuffixState* st, int32_t init_hist_len) {
++    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
++    const uint32_t stride = gridDim.x * blockDim.x;
++    constexpr uint32_t kTotalEntries = DevSuffixState::kSets * DevSuffixState::kWays;
++    for (uint32_t i = tid; i < kTotalEntries; i += stride) {
++        st->table_entry[i] = DevSuffixState::kEmptyEntry;
++    }
++    for (uint32_t i = tid; i < DevSuffixState::kSets; i += stride) {
++        st->table_rr[i] = 0u;
++    }
++    if (tid == 0u) {
++        st->hist_len = init_hist_len;
++    }
++}
++
++__global__ void __launch_bounds__(256) k_dev_suffix_index_all(
++    DevSuffixState* st, int32_t n_prompt_copied, int32_t first_tok) {
++    const int32_t tid = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
++    if (tid == 0) {
++        st->hist[static_cast<uint32_t>(n_prompt_copied) & DevSuffixState::kHistMask] = first_tok;
++        st->hist_len = n_prompt_copied + 1;
++    }
++    // Index all 4-grams ending at p in [3 .. n_prompt_copied - 1] in parallel.
++    // The final 4-gram ending at n_prompt_copied (first_tok) is NOT indexed yet so it won't self-match,
++    // and will be indexed on the first commit or we index up to n_prompt_copied - 1 (wait: lookup uses cp < cur_p,
++    // so indexing p == n_prompt_copied is also safe and lets future tokens match first_tok!).
++    const int32_t p = tid + 3;
++    if (p < n_prompt_copied) {
++        const int32_t t0 = st->hist[static_cast<uint32_t>(p - 3) & DevSuffixState::kHistMask];
++        const int32_t t1 = st->hist[static_cast<uint32_t>(p - 2) & DevSuffixState::kHistMask];
++        const int32_t t2 = st->hist[static_cast<uint32_t>(p - 1) & DevSuffixState::kHistMask];
++        const int32_t t3 = st->hist[static_cast<uint32_t>(p)     & DevSuffixState::kHistMask];
++        const uint64_t h = dev_suf_hash4(t0, t1, t2, t3);
++        const uint32_t set = static_cast<uint32_t>(h) & DevSuffixState::kSetMask;
++        const uint32_t tag = static_cast<uint32_t>(h >> 32);
++        const uint32_t way = atomicAdd(&st->table_rr[set], 1u) & (DevSuffixState::kWays - 1u);
++        st->table_entry[set * DevSuffixState::kWays + way] =
++            (static_cast<uint64_t>(tag) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(p));
++    }
++}
++
++__global__ void __launch_bounds__(32) k_dev_suffix_index_last(DevSuffixState* st) {
++    if (threadIdx.x == 0 && blockIdx.x == 0) {
++        const int32_t p = st->hist_len - 1;
++        if (p >= 3) {
++            const int32_t t0 = st->hist[static_cast<uint32_t>(p - 3) & DevSuffixState::kHistMask];
++            const int32_t t1 = st->hist[static_cast<uint32_t>(p - 2) & DevSuffixState::kHistMask];
++            const int32_t t2 = st->hist[static_cast<uint32_t>(p - 1) & DevSuffixState::kHistMask];
++            const int32_t t3 = st->hist[static_cast<uint32_t>(p)     & DevSuffixState::kHistMask];
++            const uint64_t h = dev_suf_hash4(t0, t1, t2, t3);
++            const uint32_t set = static_cast<uint32_t>(h) & DevSuffixState::kSetMask;
++            const uint32_t tag = static_cast<uint32_t>(h >> 32);
++            const uint32_t way = st->table_rr[set] & (DevSuffixState::kWays - 1u);
++            st->table_rr[set] = way + 1u;
++            st->table_entry[set * DevSuffixState::kWays + way] =
++                (static_cast<uint64_t>(tag) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(p));
++        }
++    }
++}
++
++__global__ void __launch_bounds__(32) k_dev_suffix_append(
++    DevSuffixState* st, const int32_t* __restrict__ d_toks, int32_t n) {
++    if (threadIdx.x == 0 && blockIdx.x == 0) {
++        for (int32_t i = 0; i < n; ++i) {
++            dev_suf_append_one(st, d_toks[i]);
++        }
++    }
++}
++
+ // Persistent device-side state updated once per speculative round inside the CUDA 13 While loop.
+ struct alignas(64) CondLoopState {
+     int32_t pos = 0;                 // current target KV write position
+@@ -129,6 +245,7 @@ struct CondLoopCaptureBindings {
+     uint8_t* d_win_rows = nullptr;          // [16] winning tree row indices for in-place compaction
+     int32_t* d_win_count = nullptr;         // [1] emitted token count (= rows to compact)
+     int32_t* d_old_pos = nullptr;           // [1] old target pos before advance
++    DevSuffixState* dev_suffix = nullptr;   // optional zero-VRAM device 4-gram suffix index
+ };
+ 
+ #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+@@ -296,7 +413,8 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish_tree16(
+     int32_t* __restrict__ d_win_count,
+     int32_t* __restrict__ d_old_pos,
+     CondLoopControl* __restrict__ out_ctrl,
+-    cudaGraphConditionalHandle repeat_handle) {
++    cudaGraphConditionalHandle repeat_handle,
++    DevSuffixState* dev_suffix = nullptr) {
+     if (threadIdx.x != 0) return;
+ 
+     const int32_t old_pos = state->pos;
+@@ -344,6 +462,11 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish_tree16(
+     }
+ 
+     for (int32_t s = 0; s < emitted; ++s) d_win_rows[s] = win_rows[s];
++    if (dev_suffix != nullptr && emitted > 0) {
++        for (int32_t s = 0; s < emitted; ++s) {
++            dev_suf_append_one(dev_suffix, out_toks[prod + s]);
++        }
++    }
+     *d_win_count = emitted;
+     *d_old_pos = old_pos;
+     *d_tap_pos = old_df_pos;
+@@ -715,7 +838,7 @@ public:
+             if (b.d_tree_parent && b.d_win_rows && b.d_win_count && b.d_old_pos) {
+                 detail::k_cond_verify_and_publish_tree16<<<1, 32, 0, cap_stream>>>(
+                     d_state_, b.d_df_ids, b.d_tree_parent, b.d_argmax_ids, p_tap_pos,
+-                    b.d_win_rows, b.d_win_count, b.d_old_pos, d_ctrl_, repeat_handle);
++                    b.d_win_rows, b.d_win_count, b.d_old_pos, d_ctrl_, repeat_handle, b.dev_suffix);
+                 if (emit_compact) {
+                     emit_compact();
+                 }
+diff --git "a/D:\\LLM\\Muse5070\\sources\\strata-v3\\engine\\src\\glimmer/glimmer_engine.cu" "b/D:\\LLM\\Muse5070\\sources\\strata-v4\\engine\\src\\glimmer/glimmer_engine.cu"
+index 8f31618..a91054e 100644
+--- "a/D:\\LLM\\Muse5070\\sources\\strata-v3\\engine\\src\\glimmer/glimmer_engine.cu"
++++ "b/D:\\LLM\\Muse5070\\sources\\strata-v4\\engine\\src\\glimmer/glimmer_engine.cu"
+@@ -875,6 +875,7 @@ struct DeviceWorkspace {
+     void** d_all_v = nullptr;          // [n_layers] device table of solo V cache ptrs
+     int32_t* d_layer_stride = nullptr; // [n_layers] byte stride per KV row
+     int32_t* d_layer_cap = nullptr;    // [n_layers] ring cap (0 for global)
++    condloop::DevSuffixState* dev_suffix = nullptr; // aliases unused decode tail of w.taps (+64*5*H, 0 extra VRAM)
+ 
+     // Solo KV caches per layer on this device (when !paged_batch_active)
+     std::vector<__half*> cache_k;
+@@ -2101,6 +2102,17 @@ struct GlimmerEngine::Impl {
+                 w.topk_part_cnt = w.alloc<uint8_t>(15u * 16u);
+                 const auto& dc = model.df_cfg;
+                 w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5u * static_cast<size_t>(H));
++                if (kMaxChunk > kMaxSoloVerify) {
++                    const size_t tail_bytes = static_cast<size_t>(kMaxChunk - kMaxSoloVerify) * 5u *
++                                              static_cast<size_t>(H) * sizeof(float);
++                    if (tail_bytes >= sizeof(condloop::DevSuffixState) + 256u) {
++                        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(
++                            w.taps + static_cast<size_t>(kMaxSoloVerify) * 5u * static_cast<size_t>(H));
++                        const uintptr_t aligned_addr = (base_addr + 255u) & ~static_cast<uintptr_t>(255u);
++                        w.dev_suffix = reinterpret_cast<condloop::DevSuffixState*>(aligned_addr);
++                        condloop::k_dev_suffix_clear<<<64, 256, 0, w.stream>>>(w.dev_suffix, 0);
++                    }
++                }
+                 w.df_ctx   = w.branch; // aliases Arena B
+                 w.df_delta = w.alloc<float>(static_cast<size_t>(kMaxDraft) * 1664u);
+                 w.df_prep  = w.alloc<float>(static_cast<size_t>(kMaxDraft) * static_cast<size_t>(H));
+@@ -2507,6 +2519,7 @@ struct GlimmerEngine::Impl {
+                 cb.d_win_rows = tw.df_win_rows;
+                 cb.d_win_count = tw.df_win_count;
+                 cb.d_old_pos = tw.df_old_pos;
++                if (dev_suffix_active()) cb.dev_suffix = tw.dev_suffix;
+             }
+ 
+             auto emit_draft = [&]() {
+@@ -2544,8 +2557,10 @@ struct GlimmerEngine::Impl {
+             tw.q8_1_valid = false;
+             tw.x_f16_fmt = ActBufFormat::Invalid;
+             if (ok) {
+-                std::fprintf(stderr, "[glimmer] cond_loop ready (pdl=%d, tree16=%d, tau=%.2f)\n",
+-                             used_pdl ? 1 : 0, tree16_on ? 1 : 0, tree16_tau());
++                std::fprintf(stderr,
++                             "[glimmer] cond_loop ready (pdl=%d, tree16=%d, tau0=%.2f, tau=%.2f, gamma=%.3f, rho=%.3f, dev_suf=%d)\n",
++                             used_pdl ? 1 : 0, tree16_on ? 1 : 0, tree16_tau0(), tree16_tau(),
++                             tree16_gamma(), tree16_rho(), dev_suffix_active() ? 1 : 0);
+             } else {
+                 std::fprintf(stderr, "[glimmer] cond_loop build skipped: %s\n", cerr.c_str());
+             }
+@@ -4045,6 +4060,91 @@ struct GlimmerEngine::Impl {
+         return val;
+     }
+ 
++    static float tree16_tau0() {
++        static const float val = []() {
++            const char* e = std::getenv("GLIMMER_TREE_TAU0");
++            return (e && e[0]) ? std::strtof(e, nullptr) : tree16_tau();
++        }();
++        return val;
++    }
++
++    static float tree16_gamma() {
++        static const float val = []() {
++            const char* e = std::getenv("GLIMMER_TREE_GAMMA");
++            return (e && e[0]) ? std::strtof(e, nullptr) : 1.0f;
++        }();
++        return val;
++    }
++
++    static float tree16_rho() {
++        static const float val = []() {
++            const char* e = std::getenv("GLIMMER_TREE_RHO");
++            return (e && e[0]) ? std::strtof(e, nullptr) : 1.0f;
++        }();
++        return val;
++    }
++
++    static int tree16_force_chain() {
++        static const int val = []() {
++            const char* e = std::getenv("GLIMMER_TREE_FORCE_CHAIN");
++            return (e && e[0] == '1') ? 1 : 0;
++        }();
++        return val;
++    }
++
++    static float dev_suffix_h() {
++        static const float val = []() {
++            const char* e = std::getenv("GLIMMER_DEV_SUFFIX_H");
++            return (e && e[0]) ? std::strtof(e, nullptr) : 0.35f;
++        }();
++        return val;
++    }
++
++    bool dev_suffix_active() const {
++        static const bool env_on = []() {
++            const char* e = std::getenv("GLIMMER_DEV_SUFFIX");
++            return (e && e[0] == '1');
++        }();
++        return env_on && model.num_gpus == 1 && ws[0].dev_suffix != nullptr && can_tree16() && !tree16_force_chain();
++    }
++
++    void dev_suffix_reset(const std::vector<int32_t>& prompt_ids, int32_t first_tok) {
++        if (!dev_suffix_active()) return;
++        auto& w = ws[0];
++        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
++        constexpr int32_t kMaxPrompt = static_cast<int32_t>(condloop::DevSuffixState::kHistCap - 1u);
++        const int32_t p_total = static_cast<int32_t>(prompt_ids.size());
++        const int32_t n_copy = std::min(p_total, kMaxPrompt);
++        const int32_t start = p_total - n_copy;
++        condloop::k_dev_suffix_clear<<<64, 256, 0, w.stream>>>(w.dev_suffix, 0);
++        if (n_copy > 0) {
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
++                w.dev_suffix->hist, prompt_ids.data() + start,
++                static_cast<size_t>(n_copy) * sizeof(int32_t),
++                cudaMemcpyHostToDevice, w.stream));
++        }
++        const int blocks = std::max(1, (n_copy + 255) / 256);
++        condloop::k_dev_suffix_index_all<<<static_cast<unsigned>(blocks), 256, 0, w.stream>>>(
++            w.dev_suffix, n_copy, first_tok);
++        condloop::k_dev_suffix_index_last<<<1, 32, 0, w.stream>>>(w.dev_suffix);
++    }
++
++    void dev_suffix_append_host(const int32_t* toks, int n) {
++        if (!dev_suffix_active() || n <= 0 || toks == nullptr) return;
++        auto& w = ws[0];
++        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
++        const int chunk_cap = std::max(kMaxChunk, kMaxSoloVerify);
++        int off = 0;
++        while (off < n) {
++            const int cnt = std::min(chunk_cap, n - off);
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
++                w.d_tok_ids, toks + off, static_cast<size_t>(cnt) * sizeof(int32_t),
++                cudaMemcpyHostToDevice, w.stream));
++            condloop::k_dev_suffix_append<<<1, 32, 0, w.stream>>>(w.dev_suffix, w.d_tok_ids, cnt);
++            off += cnt;
++        }
++    }
++
+     void compact_tree16_body_gpu(DeviceWorkspace& w) {
+         const auto& cfg = model.cfg;
+         kernels::k_compact_tree_kv<<<static_cast<unsigned>(cfg.n_layers), 256, 0, w.stream>>>(
+@@ -4096,7 +4196,7 @@ struct GlimmerEngine::Impl {
+                     kernels::k_qk_norm_rope_kv_q4_1<<<g, blk, 0, w.stream>>>(
+                         w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                         reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
+-                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
++                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true, t_dep);
+                     break;
+                 case KvMode::NvFp4:
+                     kernels::k_qk_norm_rope_kv_nvfp4<<<g, blk, 0, w.stream>>>(
+@@ -4219,6 +4319,9 @@ struct GlimmerEngine::Impl {
+                 return;
+             }
+         }
++        if (tree_mode && T == kMaxDraft) {
++            throw std::runtime_error("tree_mode requires launch_gqa16_splitk_tc; refusing unsafe causal fallback");
++        }
+ 
+         switch (lkv) {
+             case KvMode::Q8_0: {
+@@ -5316,8 +5419,11 @@ struct GlimmerEngine::Impl {
+                 }
+             } else {
+                 project(w, dl.wq, w.df_prep, w.q, M, qkv_quant);
+-                project(w, dl.wk, w.df_prep, w.k, M, true);
+-                project(w, dl.wv, w.df_prep, w.v, M, true);
++                {
++                    const pdl::SiblingScope sib(overlap_siblings);
++                    project(w, dl.wk, w.df_prep, w.k, M, true);
++                    project(w, dl.wv, w.df_prep, w.v, M, true);
++                }
+             }
+ 
+             kernels::k_qk_norm_rope_kv<<<dim3(static_cast<unsigned>(dc.n_head + dc.n_kv), static_cast<unsigned>(M)),
+@@ -5328,7 +5434,7 @@ struct GlimmerEngine::Impl {
+ 
+             if (use_kv_split && w.kv_part_o != nullptr &&
+                 dc.n_head == 32 && dc.n_kv == 8 && dc.head_dim == 128 && M <= kMaxDraft) {
+-                const int df_tc_splits = (w.sm_count >= 120) ? 16 : 8;
++                const int df_tc_splits = (w.sm_count >= 64) ? 16 : 8;
+                 if (fatc::available(w.sm_major, w.sm_minor) &&
+                     fatc::launch_dflash_gqa4_splitk_tc(
+                         w.q, w.df_cache_k[l], w.df_cache_v[l],
+@@ -5403,21 +5509,37 @@ struct GlimmerEngine::Impl {
+                 w.q8_1_valid = false;
+                 w.x_f16_fmt = ActBufFormat::Invalid;
+             } else {
+-                bool df_ffn_fused = false;
++                bool df_ffn_done = false;
+                 if (gu_quant && dn_quant && allow_tc16(w) &&
+                     dl.wffn_gate.qtype == 12 && dl.wffn_up.qtype == 12 &&
+                     dl.wffn_gate.n_out == I && dl.wffn_up.n_out == I &&
+                     tc16::launch_tc16_q4k_ffn_gu_swiglu_q8_1(
+                         dl.wffn_gate.d_ptr, dl.wffn_up.d_ptr, w.q8_1, w.ffn_act,
+                         dl.wffn_gate.n_in, I, M, w.stream)) {
+-                    const size_t ffn_q8_bytes = static_cast<size_t>(M) * (static_cast<size_t>(I) >> 5) * 36u;
+-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+-                        w.q8_1, w.ffn_act, ffn_q8_bytes, cudaMemcpyDeviceToDevice, w.stream));
+-                    w.q8_1_valid = true;
+-                    w.x_f16_fmt = ActBufFormat::Invalid;
+-                    df_ffn_fused = true;
++                    // Opus Patch #4: zero-copy directly from w.ffn_act (drops 5x 359 KB cudaMemcpyAsync/round!)
++                    const bool dn_direct =
++                        (dl.wffn_down.qtype == 12 && w.kv_part_o != nullptr && tc16_bm_mode == 0 &&
++                         tc16::launch_tc16_q4k_splitk(
++                             dl.wffn_down.d_ptr, w.ffn_act, w.branch, w.kv_part_o, w.kv_part_o_floats,
++                             I, H, M, w.stream)) ||
++                        glimmer_tc16_dispatch(
++                            dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_act, w.branch,
++                            I, H, M, tc16_bm_mode, w.stream);
++                    if (dn_direct) {
++                        w.q8_1_valid = false;
++                        w.x_f16_fmt = ActBufFormat::Invalid;
++                        df_ffn_done = true;
++                    } else {
++                        const size_t ffn_q8_bytes = static_cast<size_t>(M) * (static_cast<size_t>(I) >> 5) * 36u;
++                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
++                            w.q8_1, w.ffn_act, ffn_q8_bytes, cudaMemcpyDeviceToDevice, w.stream));
++                        w.q8_1_valid = true;
++                        w.x_f16_fmt = ActBufFormat::Invalid;
++                        project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
++                        df_ffn_done = true;
++                    }
+                 }
+-                if (!df_ffn_fused) {
++                if (!df_ffn_done) {
+                     project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
+                     project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
+ 
+@@ -5430,8 +5552,8 @@ struct GlimmerEngine::Impl {
+                         kernels::k_swiglu_inplace<<<(((M * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
+                             w.ffn_g, w.ffn_u, M * I);
+                     }
++                    project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
+                 }
+-                project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
+             }
+ 
+             // Fused post-FFN conv(side=1) + residual add + next layer attn_norm (or output_norm rows 1..15)!
+@@ -5465,7 +5587,11 @@ struct GlimmerEngine::Impl {
+                 w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
+                 15, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
+         }
+-        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
++        const bool reuse_sel_q8 = reuse_lm_q8 &&
++                                  !is_float_qtype(model.df_sel_hidden.qtype) &&
++                                  !model.df_sel_hidden.nvfp4_prepacked &&
++                                  !will_use_fp4_tc(w, model.df_sel_hidden, 15);
++        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, reuse_sel_q8);
+         if (gpu_sel_in_graph) {
+             if (tree_mode) {
+                 kernels::launch_dflash_selector_tree16(
+@@ -5474,7 +5600,10 @@ struct GlimmerEngine::Impl {
+                     w.df_cands, w.df_gate, w.df_ids,
+                     w.df_tree_parent, w.df_tree_depth, w.df_tree_mask,
+                     w.df_anchor, dc.selector_rank, cfg.vocab_size, w.df_cand_cnt,
+-                    tree16_tau(), w.stream);
++                    tree16_tau0(), tree16_tau(), tree16_gamma(), tree16_rho(),
++                    cfg.eos_id, cfg.eot_id, tree16_force_chain(),
++                    dev_suffix_active() ? w.dev_suffix : nullptr,
++                    dev_suffix_h(), w.stream);
+             } else {
+                 kernels::launch_dflash_selector_chain15(
+                     reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
+@@ -7040,6 +7169,9 @@ std::vector<int32_t> GlimmerEngine::generate(
+     if (suffix_active) {
+         impl_->suffix.reset(prompt_ids, tok);
+     }
++    if (use_dflash && greedy_fast) {
++        impl_->dev_suffix_reset(prompt_ids, tok);
++    }
+ 
+     auto emit_one_width1 = [&](bool capture_taps) -> bool {
+         impl_->ensure_kv_mapped(pos + 1);
+@@ -7071,6 +7203,7 @@ std::vector<int32_t> GlimmerEngine::generate(
+         generated.push_back(tok);
+         if (pen_on) pen_hist.push_back(tok);
+         if (suffix_active) impl_->suffix.commit(1, &tok, -1);
++        if (use_dflash && greedy_fast) impl_->dev_suffix_append_host(&tok, 1);
+         ++stats.rounds;
+         if (on_delta && !on_delta({tok})) return false;
+         return true;
+@@ -7182,6 +7315,7 @@ std::vector<int32_t> GlimmerEngine::generate(
+                         cb.d_win_rows = tw.df_win_rows;
+                         cb.d_win_count = tw.df_win_count;
+                         cb.d_old_pos = tw.df_old_pos;
++                        if (impl_->dev_suffix_active()) cb.dev_suffix = tw.dev_suffix;
+                     }
+ 
+                     auto emit_draft = [&]() {
+@@ -7217,8 +7351,10 @@ std::vector<int32_t> GlimmerEngine::generate(
+                         }
+                     }
+                     if (ok) {
+-                        std::fprintf(stderr, "[glimmer] cond_loop ready (pdl=%d, tree16=%d, tau=%.2f)\n",
+-                                     used_pdl ? 1 : 0, tree16_on ? 1 : 0, Impl::tree16_tau());
++                        std::fprintf(stderr,
++                                     "[glimmer] cond_loop ready (pdl=%d, tree16=%d, tau0=%.2f, tau=%.2f, gamma=%.3f, rho=%.3f, dev_suf=%d)\n",
++                                     used_pdl ? 1 : 0, tree16_on ? 1 : 0, Impl::tree16_tau0(), Impl::tree16_tau(),
++                                     Impl::tree16_gamma(), Impl::tree16_rho(), impl_->dev_suffix_active() ? 1 : 0);
+                     } else {
+                         std::fprintf(stderr, "[glimmer] cond_loop build skipped: %s\n", cerr.c_str());
+                     }
+@@ -7354,6 +7490,9 @@ std::vector<int32_t> GlimmerEngine::generate(
+             }
+             stats.drafts_offered += offer_cap;
+             stats.drafts_accepted += retained_accepted;
++            if (greedy_fast && !step_tokens.empty()) {
++                impl_->dev_suffix_append_host(step_tokens.data(), static_cast<int>(step_tokens.size()));
++            }
+             if (suffix_active && !step_tokens.empty()) {
+                 const int next_cur = (from_suffix && accepted >= 1 && sp.tentative_cursor >= 0)
+                                          ? (sp.tentative_cursor + commit_n)
+diff --git "a/D:\\LLM\\Muse5070\\sources\\strata-v3\\engine\\src\\glimmer/glimmer_flash_attn_tc.cuh" "b/D:\\LLM\\Muse5070\\sources\\strata-v4\\engine\\src\\glimmer/glimmer_flash_attn_tc.cuh"
+index a2c365d..f7cd706 100644
+--- "a/D:\\LLM\\Muse5070\\sources\\strata-v3\\engine\\src\\glimmer/glimmer_flash_attn_tc.cuh"
++++ "b/D:\\LLM\\Muse5070\\sources\\strata-v4\\engine\\src\\glimmer/glimmer_flash_attn_tc.cuh"
+@@ -1224,15 +1224,14 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
+             } else {
+ #pragma unroll
+                 for (int n = 0; n < 4; ++n) {
+-#pragma unroll
+-                    for (int e = 0; e < 2; ++e) {
+-                        const float pa = (sc[n][e] > -1e29f) ? exp2f(sc[n][e] - mnA) : 0.0f;
+-                        const float pb = (sc[n][2 + e] > -1e29f) ? exp2f(sc[n][2 + e] - mnB) : 0.0f;
+-                        sc[n][e] = pa;
+-                        sc[n][2 + e] = pb;
+-                        suA += pa;
+-                        suB += pb;
+-                    }
++                    const float pa0 = (sc[n][0] > -1e29f) ? exp2f(sc[n][0] - mnA) : 0.0f;
++                    const float pa1 = (sc[n][1] > -1e29f) ? exp2f(sc[n][1] - mnA) : 0.0f;
++                    const float pb0 = (sc[n][2] > -1e29f) ? exp2f(sc[n][2] - mnB) : 0.0f;
++                    const float pb1 = (sc[n][3] > -1e29f) ? exp2f(sc[n][3] - mnB) : 0.0f;
++                    sc[n][0] = pa0; sc[n][1] = pa1;
++                    sc[n][2] = pb0; sc[n][3] = pb1;
++                    suA += pa0 + pa1;
++                    suB += pb0 + pb1;
+                 }
+             }
+             lrA = lrA * corA + suA;
+diff --git "a/D:\\LLM\\Muse5070\\sources\\strata-v3\\engine\\src\\glimmer/glimmer_kernels.cuh" "b/D:\\LLM\\Muse5070\\sources\\strata-v4\\engine\\src\\glimmer/glimmer_kernels.cuh"
+index 85dd13b..f05b3a5 100644
+--- "a/D:\\LLM\\Muse5070\\sources\\strata-v3\\engine\\src\\glimmer/glimmer_kernels.cuh"
++++ "b/D:\\LLM\\Muse5070\\sources\\strata-v4\\engine\\src\\glimmer/glimmer_kernels.cuh"
+@@ -6127,7 +6127,8 @@ inline void launch_dflash_selector_chain15(
+                 d_stoch_temp, d_pos);
+ }
+ 
+-// Best-First Predecessor-Conditioned T=16 Tree Builder (same 15 warp expansions as chain15, ~15 us, 0 extra VRAM).
++// Best-First Predecessor-Conditioned T=16 Tree Builder v2 (missing-mass calibration + zero-VRAM suffix-in-tree!).
++// Same 15 warp expansions as chain15 (~15 us, 0 extra VRAM).
+ // Builds a topologically ordered 16-node speculative tree (node 0 = anchor, parent[n] < n, depth[n] in 1..15).
+ __global__ void k_dflash_selector_tree16(
+     const __nv_bfloat16* __restrict__ pred_cb,
+@@ -6141,7 +6142,15 @@ __global__ void k_dflash_selector_tree16(
+     const int32_t* GLIMMER_PDL_RESTRICT d_anchor,
+     int rank, int vocab,
+     const uint8_t* GLIMMER_PDL_RESTRICT cand_cnt,
+-    float tree_tau) {
++    float tree_tau0,
++    float tree_tau_deep,
++    float tree_gamma,
++    float tree_rho,
++    int32_t eos_id,
++    int32_t eot_id,
++    int force_chain,
++    const strata::glimmer::condloop::DevSuffixState* dev_suf,
++    float suf_h_base) {
+     const int tid = static_cast<int>(threadIdx.x);
+     const int warp = tid >> 5;
+     const int lane = tid & 31;
+@@ -6151,6 +6160,12 @@ __global__ void k_dflash_selector_tree16(
+     __shared__ uint8_t s_node_dep[16];
+     __shared__ uint16_t s_node_mask[16];
+     __shared__ float s_node_logp[16];
++    __shared__ uint8_t s_node_forked[16];
++    __shared__ int8_t s_node_suf_pos[16];
++
++    __shared__ int32_t s_suf_toks[15];
++    __shared__ int32_t s_suf_len;
++    __shared__ float s_suf_h;
+ 
+     __shared__ float s_raw_sc[16];
+     __shared__ int32_t s_raw_id[16];
+@@ -6160,6 +6175,8 @@ __global__ void k_dflash_selector_tree16(
+     __shared__ int32_t s_f_tok[240];
+     __shared__ uint8_t s_f_par[240];
+     __shared__ uint8_t s_f_dep[240];
++    __shared__ uint8_t s_f_forked[240];
++    __shared__ int8_t s_f_suf_next[240];
+ 
+     pdl::wait();
+     pdl::trigger();
+@@ -6169,13 +6186,18 @@ __global__ void k_dflash_selector_tree16(
+                          ((reinterpret_cast<uintptr_t>(succ_cb) & 7u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0u);
+     const int rank4 = rank >> 2;
+-    const float inv_tau = (tree_tau > 1e-4f) ? (1.0f / tree_tau) : 1000.0f;
++    const float inv_tau0 = (tree_tau0 > 1e-4f) ? (1.0f / tree_tau0) : 1000.0f;
++    const float inv_tau_deep = (tree_tau_deep > 1e-4f) ? (1.0f / tree_tau_deep) : 1000.0f;
++    const float log_gamma = (tree_gamma > 1e-4f && tree_gamma < 1.0f) ? logf(tree_gamma) : 0.0f;
++    const float log_rho = (tree_rho > 1e-4f && tree_rho < 1.0f) ? logf(tree_rho) : 0.0f;
+ 
+     if (tid < 240) {
+         s_f_logp[tid] = -INFINITY;
+         s_f_tok[tid] = 0;
+         s_f_par[tid] = 0;
+         s_f_dep[tid] = 1;
++        s_f_forked[tid] = 0u;
++        s_f_suf_next[tid] = -1;
+     }
+     if (tid == 0) {
+         int32_t aid = pdl::ld_act(d_anchor);
+@@ -6185,19 +6207,88 @@ __global__ void k_dflash_selector_tree16(
+         s_node_dep[0] = 0u;
+         s_node_mask[0] = 1u;
+         s_node_logp[0] = 0.0f;
++        s_node_forked[0] = 0u;
++
++        // Zero-VRAM Device-Side 4-Gram Suffix Lookup (<2 us, 0 extra launches)
++        int32_t m_len = 0;
++        float m_h = 0.0f;
++        if (!force_chain && dev_suf != nullptr && suf_h_base > 0.0f) {
++            using S = strata::glimmer::condloop::DevSuffixState;
++            const int32_t hlen = dev_suf->hist_len;
++            if (hlen >= 4) {
++                const int32_t cur_p = hlen - 1;
++                const int32_t t3 = dev_suf->hist[static_cast<uint32_t>(cur_p) & S::kHistMask];
++                if (t3 == aid) {
++                    const int32_t t0 = dev_suf->hist[static_cast<uint32_t>(cur_p - 3) & S::kHistMask];
++                    const int32_t t1 = dev_suf->hist[static_cast<uint32_t>(cur_p - 2) & S::kHistMask];
++                    const int32_t t2 = dev_suf->hist[static_cast<uint32_t>(cur_p - 1) & S::kHistMask];
++                    const uint64_t h = strata::glimmer::condloop::dev_suf_hash4(t0, t1, t2, t3);
++                    const uint32_t set = static_cast<uint32_t>(h) & S::kSetMask;
++                    const uint32_t tag = static_cast<uint32_t>(h >> 32);
++                    const int32_t min_live = (hlen > static_cast<int32_t>(S::kHistCap))
++                                                 ? (hlen - static_cast<int32_t>(S::kHistCap))
++                                                 : 0;
++                    int32_t best_ctx = 0;
++                    int32_t best_p = -1;
++                    for (uint32_t w = 0; w < S::kWays; ++w) {
++                        const uint64_t ent = dev_suf->table_entry[set * S::kWays + w];
++                        if (ent == S::kEmptyEntry) continue;
++                        if (static_cast<uint32_t>(ent >> 32) != tag) continue;
++                        const int32_t cp = static_cast<int32_t>(static_cast<uint32_t>(ent));
++                        if (cp < min_live + 3 || cp >= cur_p) continue;
++                        if (dev_suf->hist[static_cast<uint32_t>(cp)     & S::kHistMask] != t3 ||
++                            dev_suf->hist[static_cast<uint32_t>(cp - 1) & S::kHistMask] != t2 ||
++                            dev_suf->hist[static_cast<uint32_t>(cp - 2) & S::kHistMask] != t1 ||
++                            dev_suf->hist[static_cast<uint32_t>(cp - 3) & S::kHistMask] != t0) {
++                            continue;
++                        }
++                        int32_t ctx = 4;
++                        while (ctx < 32 && (cp - ctx) >= min_live && (cur_p - ctx) >= min_live) {
++                            if (dev_suf->hist[static_cast<uint32_t>(cp - ctx) & S::kHistMask] !=
++                                dev_suf->hist[static_cast<uint32_t>(cur_p - ctx) & S::kHistMask]) {
++                                break;
++                            }
++                            ++ctx;
++                        }
++                        if (ctx > best_ctx || (ctx == best_ctx && cp > best_p)) {
++                            best_ctx = ctx;
++                            best_p = cp;
++                        }
++                    }
++                    if (best_p >= 0 && best_ctx >= 6) {
++                        const int32_t avail = cur_p - best_p;
++                        m_len = (avail < 15) ? avail : 15;
++                        for (int32_t k = 0; k < m_len; ++k) {
++                            int32_t z = dev_suf->hist[static_cast<uint32_t>(best_p + 1 + k) & S::kHistMask];
++                            if (z < 0 || z >= vocab) { m_len = k; break; }
++                            s_suf_toks[k] = z;
++                        }
++                        if (m_len > 0) {
++                            if (best_ctx >= 10)     m_h = fminf(0.85f, suf_h_base + 0.25f);
++                            else if (best_ctx >= 8) m_h = fminf(0.75f, suf_h_base + 0.12f);
++                            else                    m_h = fminf(0.65f, suf_h_base);
++                        }
++                    }
++                }
++            }
++        }
++        s_suf_len = m_len;
++        s_suf_h = m_h;
++        s_node_suf_pos[0] = (m_len > 0) ? 0 : -1;
+     }
+     __syncthreads();
+ 
+     for (int step = 0; step < 15; ++step) {
+         const int u = step;
+         const int dep = static_cast<int>(s_node_dep[u]);
+-        if (dep < 15) {
++        const int32_t pred_id = s_node_id[u];
++        const bool is_stop_node = (u > 0) && ((eos_id >= 0 && pred_id == eos_id) || (eot_id >= 0 && pred_id == eot_id));
++        if (dep < 15 && (!is_stop_node || force_chain)) {
+             const int r = dep;
+-            const int32_t pred_id = s_node_id[u];
+             const int row_cnt = cand_cnt ? static_cast<int>(pdl::ld_act(cand_cnt + r)) : 16;
+             const DraftCand* cp = cand + r * 16 + warp;
+             const DraftCand succ{pdl::ld_act(&cp->score), pdl::ld_act(&cp->id)};
+-            const bool real_cand = (warp < row_cnt && succ.id >= 0 && succ.id < vocab && !isnan(succ.score));
++            const bool real_cand = (warp < row_cnt && succ.id >= 0 && succ.id < vocab && isfinite(succ.score));
+             float v = 0.0f;
+             if (real_cand) {
+                 const __nv_bfloat16* p_row = pred_cb + static_cast<size_t>(pred_id) * rank;
+@@ -6233,25 +6324,106 @@ __global__ void k_dflash_selector_tree16(
+             __syncthreads();
+ 
+             if (warp == 0) {
+-                const bool ok = (lane < 16) && (s_raw_ok[lane] != 0u) && !isnan(s_raw_sc[lane]);
++                const bool ok = (lane < 16) && (s_raw_ok[lane] != 0u) && isfinite(s_raw_sc[lane]);
+                 const float sc = ok ? s_raw_sc[lane] : -INFINITY;
++                const int32_t cid = ok ? s_raw_id[lane] : 0;
++
++                // Find argmax candidate (tie-break: lower token id, matching chain15)
+                 float mx = sc;
+-#pragma unroll
+-                for (int off = 8; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
++                int best_lane = ok ? lane : 16;
++                int32_t best_id = cid;
++#pragma unroll
++                for (int off = 8; off > 0; off >>= 1) {
++                    const float omx = __shfl_xor_sync(0xffffffffu, mx, off);
++                    const int ol = __shfl_xor_sync(0xffffffffu, best_lane, off);
++                    const int32_t oid = __shfl_xor_sync(0xffffffffu, best_id, off);
++                    if (ol < 16 && (best_lane >= 16 || omx > mx || (omx == mx && oid < best_id))) {
++                        mx = omx; best_lane = ol; best_id = oid;
++                    }
++                }
+                 mx = __shfl_sync(0xffffffffu, mx, 0);
+-                const float scaled = ok ? fmaxf(-60.0f, (sc - mx) * inv_tau) : -60.0f;
+-                const float ex = ok ? expf(scaled) : 0.0f;
+-                float sum_ex = ex;
+-#pragma unroll
+-                for (int off = 8; off > 0; off >>= 1) sum_ex += __shfl_xor_sync(0xffffffffu, sum_ex, off);
+-                sum_ex = __shfl_sync(0xffffffffu, sum_ex, 0);
+-                if (lane < 16) {
+-                    const int f_idx = step * 16 + lane;
++                best_lane = __shfl_sync(0xffffffffu, best_lane, 0);
++
++                if (force_chain) {
++                    if (lane == 0) {
++                        const int f_idx = step * 16;
++                        s_f_logp[f_idx] = (best_lane < 16) ? (s_node_logp[u] - 1e-3f) : -INFINITY;
++                        s_f_tok[f_idx] = (best_lane < 16) ? s_raw_id[best_lane] : 0;
++                        s_f_par[f_idx] = static_cast<uint8_t>(u);
++                        s_f_dep[f_idx] = static_cast<uint8_t>(dep + 1);
++                        s_f_forked[f_idx] = 0u;
++                        s_f_suf_next[f_idx] = -1;
++                    }
++                } else {
++                    const float inv_tau = (dep == 0) ? inv_tau0 : inv_tau_deep;
++                    const float scaled = ok ? fmaxf(-60.0f, (sc - mx) * inv_tau) : -60.0f;
++                    const float ex = ok ? expf(scaled) : 0.0f;
++                    float sum_ex = ex;
++#pragma unroll
++                    for (int off = 8; off > 0; off >>= 1) sum_ex += __shfl_xor_sync(0xffffffffu, sum_ex, off);
++                    sum_ex = __shfl_sync(0xffffffffu, sum_ex, 0);
++
++                    const float step_log_c = log_gamma + (s_node_forked[u] ? log_rho : 0.0f);
+                     const float log_z = (sum_ex > 0.0f) ? logf(sum_ex) : 0.0f;
+-                    s_f_logp[f_idx] = (ok && sum_ex > 0.0f) ? (s_node_logp[u] + scaled - log_z) : -INFINITY;
+-                    s_f_tok[f_idx] = ok ? s_raw_id[lane] : 0;
+-                    s_f_par[f_idx] = static_cast<uint8_t>(u);
+-                    s_f_dep[f_idx] = static_cast<uint8_t>(dep + 1);
++                    const float q_prob = (ok && sum_ex > 0.0f) ? expf(step_log_c + scaled - log_z) : 0.0f;
++
++                    const int8_t sp = s_node_suf_pos[u];
++                    const bool has_suf = (sp >= 0 && sp < s_suf_len && s_suf_h > 0.0f);
++                    const int32_t z_tok = has_suf ? s_suf_toks[sp] : -1;
++                    const bool is_z = has_suf && ok && (cid == z_tok);
++                    const uint32_t z_mask = __ballot_sync(0xffffffffu, is_z);
++                    const bool z_in_top16 = (z_mask != 0u);
++
++                    // Find worst slot (lowest q_prob among lanes 0..15) in case z is outside Top-16
++                    float min_q = (lane < 16) ? (ok ? q_prob : -1.0f) : 2.0f;
++                    int worst_lane = (lane < 16) ? lane : 16;
++#pragma unroll
++                    for (int off = 8; off > 0; off >>= 1) {
++                        const float oq = __shfl_xor_sync(0xffffffffu, min_q, off);
++                        const int ol = __shfl_xor_sync(0xffffffffu, worst_lane, off);
++                        if (ol < 16 && (worst_lane >= 16 || oq < min_q || (oq == min_q && ol > worst_lane))) {
++                            min_q = oq; worst_lane = ol;
++                        }
++                    }
++                    worst_lane = __shfl_sync(0xffffffffu, worst_lane, 0);
++
++                    if (lane < 16) {
++                        const int f_idx = step * 16 + lane;
++                        float out_lp = -INFINITY;
++                        int32_t out_tok = ok ? cid : 0;
++                        uint8_t out_fk = (s_node_forked[u] || lane != best_lane) ? 1u : 0u;
++                        int8_t out_sn = -1;
++
++                        if (has_suf) {
++                            const float h = s_suf_h;
++                            if (z_in_top16) {
++                                if (ok && sum_ex > 0.0f) {
++                                    const float pm = (1.0f - h) * q_prob + (is_z ? h : 0.0f);
++                                    out_lp = s_node_logp[u] + logf(fmaxf(pm, 1e-20f));
++                                    if (is_z) { out_sn = static_cast<int8_t>(sp + 1); out_fk = 0u; }
++                                }
++                            } else {
++                                if (lane == worst_lane) {
++                                    out_tok = z_tok;
++                                    out_lp = s_node_logp[u] + logf(fmaxf(h, 1e-20f));
++                                    out_sn = static_cast<int8_t>(sp + 1);
++                                    out_fk = 0u;
++                                } else if (ok && sum_ex > 0.0f) {
++                                    const float pm = (1.0f - h) * q_prob;
++                                    out_lp = s_node_logp[u] + logf(fmaxf(pm, 1e-20f));
++                                }
++                            }
++                        } else if (ok && sum_ex > 0.0f) {
++                            out_lp = s_node_logp[u] + step_log_c + scaled - log_z;
++                        }
++
++                        s_f_logp[f_idx] = out_lp;
++                        s_f_tok[f_idx] = out_tok;
++                        s_f_par[f_idx] = static_cast<uint8_t>(u);
++                        s_f_dep[f_idx] = static_cast<uint8_t>(dep + 1);
++                        s_f_forked[f_idx] = out_fk;
++                        s_f_suf_next[f_idx] = out_sn;
++                    }
+                 }
+             }
+             __syncthreads();
+@@ -6288,6 +6460,8 @@ __global__ void k_dflash_selector_tree16(
+                     s_node_dep[nid] = ndep;
+                     s_node_mask[nid] = static_cast<uint16_t>(s_node_mask[par] | (1u << nid));
+                     s_node_logp[nid] = best_lp;
++                    s_node_forked[nid] = s_f_forked[best_idx];
++                    s_node_suf_pos[nid] = s_f_suf_next[best_idx];
+                     s_f_logp[best_idx] = -INFINITY;
+                 } else {
+                     const uint8_t par = static_cast<uint8_t>(step);
+@@ -6297,6 +6471,8 @@ __global__ void k_dflash_selector_tree16(
+                     s_node_dep[nid] = ndep;
+                     s_node_mask[nid] = static_cast<uint16_t>(s_node_mask[par] | (1u << nid));
+                     s_node_logp[nid] = -1e20f;
++                    s_node_forked[nid] = 1u;
++                    s_node_suf_pos[nid] = -1;
+                 }
+             }
+         }
+@@ -6323,11 +6499,21 @@ inline void launch_dflash_selector_tree16(
+     const int32_t* d_anchor,
+     int rank, int vocab,
+     const uint8_t* cand_cnt,
+-    float tree_tau,
++    float tree_tau0,
++    float tree_tau_deep,
++    float tree_gamma,
++    float tree_rho,
++    int32_t eos_id,
++    int32_t eot_id,
++    int force_chain,
++    const strata::glimmer::condloop::DevSuffixState* dev_suf,
++    float suf_h_base,
+     cudaStream_t stream) {
+     pdl::launch(k_dflash_selector_tree16, dim3(1), dim3(512), 0, stream,
+                 pred_cb, succ_cb, cand, gate, out_ids, out_parent, out_depth, out_mask,
+-                d_anchor, rank, vocab, cand_cnt, tree_tau);
++                d_anchor, rank, vocab, cand_cnt,
++                tree_tau0, tree_tau_deep, tree_gamma, tree_rho,
++                eos_id, eot_id, force_chain, dev_suf, suf_h_base);
+ }
+ 
+ // In-place KV cache compactor for winning T=16 tree paths across all layers (1 block per layer).
+diff --git "a/D:\\LLM\\Muse5070\\sources\\strata-v3\\engine\\src\\glimmer/glimmer_tc16_wide.cuh" "b/D:\\LLM\\Muse5070\\sources\\strata-v4\\engine\\src\\glimmer/glimmer_tc16_wide.cuh"
+index 734b81d..66888b6 100644
+--- "a/D:\\LLM\\Muse5070\\sources\\strata-v3\\engine\\src\\glimmer/glimmer_tc16_wide.cuh"
++++ "b/D:\\LLM\\Muse5070\\sources\\strata-v4\\engine\\src\\glimmer/glimmer_tc16_wide.cuh"
+@@ -668,7 +668,7 @@ __global__ void __launch_bounds__(256) k_tc16_splitk_reduce_f4(
+ // ============================================================================
+ // 2. IQ3_XXS (18, 98B) / IQ3_S (21, 110B): K=512 cp.async.cg slab, BM=16/32/64
+ // ============================================================================
+-template <int QTYPE, int RM, int NTILES, bool SPLIT_K = false>
++template <int QTYPE, int RM, int NTILES, bool SPLIT_K = false, bool USE_RAW592 = false>
+ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
+     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
+     int n_in, int n_out, int T, int num_splits = 1, int sibling = 0) {
+@@ -676,7 +676,9 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
+     static_assert(QTYPE == 18 || QTYPE == 21, "IQ3_XXS or IQ3_S");
+     constexpr int BM = RM * 16;
+     constexpr int BN = NTILES * 8;
+-    constexpr int ACT_STAGES = (NTILES == 1) ? 2 : 1;
++    constexpr int ACT_STAGES = (USE_RAW592 || NTILES != 1) ? 1 : 2;
++    constexpr int ACT_BN = USE_RAW592 ? 1 : BN;
++    constexpr int RAW_BN = USE_RAW592 ? BN : 1;
+     const int t_base = static_cast<int>(blockIdx.y) * BN;
+     const int t_rem = T - t_base;
+     if (t_rem <= 0) return;
+@@ -699,6 +701,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
+     const uintptr_t w_lo = reinterpret_cast<uintptr_t>(weights);
+     const uintptr_t w_hi = w_lo + static_cast<size_t>(n_out) * rbytes;
+     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
++    const uint8_t* const xraw_tile = reinterpret_cast<const uint8_t*>(xq_tile);
++    const size_t xrow_bytes = static_cast<size_t>(nb32) * 36u;
+     float* const y_tile = y + (SPLIT_K ? (static_cast<size_t>(sk) * T + t_base) : static_cast<size_t>(t_base)) * n_out;
+ 
+     __shared__ alignas(16) uint8_t sw[2][BM][STRIDE];
+@@ -706,9 +710,12 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
+     __shared__ alignas(16) uint8_t s_ksigns[128];
+     __shared__ union {
+         struct {
+-            alignas(16) int8_t xq[ACT_STAGES][BN][528];
+-            alignas(16) __half dx[ACT_STAGES][16][BN];
++            alignas(16) int8_t xq[ACT_STAGES][ACT_BN][528];
++            alignas(16) __half dx[ACT_STAGES][16][ACT_BN];
+         } act;
++        struct {
++            alignas(16) uint8_t raw[RAW_BN][592];
++        } ract;
+         float red[8][BN][17];
+     } u;
+     static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(s_ksigns) + sizeof(u) <= 49152u, "k_tc16_iq3_wide SMEM <= 48 KiB");
+@@ -749,10 +756,34 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
+         row_off0[rm] = (r0 < n_out) ? static_cast<uint32_t>((w_lo + static_cast<size_t>(r0) * rbytes) & 15u) : 0u;
+         row_off1[rm] = (r1 < n_out) ? static_cast<uint32_t>((w_lo + static_cast<size_t>(r1) * rbytes) & 15u) : 0u;
+     }
++    auto stage_raw592 = [&](int pair) {
++        if constexpr (USE_RAW592) {
++            constexpr int N_IT = (BN * 36 + 255) / 256;
++            const size_t poff = static_cast<size_t>(pair) * 576u;
++#pragma unroll
++            for (int k = 0; k < N_IT; ++k) {
++                const int idx = tid + k * 256;
++                if (idx < BN * 36) {
++                    const int tk = (idx * 1821) >> 16; // exact idx/36 for 0 <= idx < 576
++                    const int seg = idx - tk * 36;
++                    const bool ok = (tk < T_cur);
++                    const unsigned sd = static_cast<unsigned>(__cvta_generic_to_shared(&u.ract.raw[tk][seg * 16]));
++                    const uint8_t* gs = xraw_tile + static_cast<size_t>(ok ? tk : 0) * xrow_bytes + poff + seg * 16;
++                    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
++                                 :: "r"(sd), "l"(gs), "r"(ok ? 16 : 0) : "memory");
++                }
++            }
++            tc16_cp_async_commit();
++        }
++    };
+     cp_async_slab_wide<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
+     pdl::wait_unless_sibling(sibling);
+     pdl::trigger();
+-    stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
++    if constexpr (USE_RAW592) {
++        stage_raw592(p_beg);
++    } else {
++        stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
++    }
+     tc16_cp_async_wait<0>();
+     if (tile_has_edge) fixup_slab_edge<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
+     __syncthreads();
+@@ -787,13 +818,21 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
+ #pragma unroll
+                 for (int nt = 0; nt < NTILES; ++nt) {
+                     const int tg = nt * 8 + g;
+-                    const uint2 bv = *reinterpret_cast<const uint2*>(&u.act.xq[act_slot][tg][b_act * 32 + tig * 8]);
+-                    b0_h[nt] = bv.x;
+-                    b1_h[nt] = bv.y;
+                     const int t0 = nt * 8 + 2 * tig;
+-                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
+-                    dx0_h[nt] = __low2float(hdx);
+-                    dx1_h[nt] = __high2float(hdx);
++                    if constexpr (USE_RAW592) {
++                        const int boff = b_act * 36;
++                        b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][boff + 4 + tig * 8]);
++                        b1_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][boff + 4 + tig * 8 + 4]);
++                        dx0_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0][boff]));
++                        dx1_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0 + 1][boff]));
++                    } else {
++                        const uint2 bv = *reinterpret_cast<const uint2*>(&u.act.xq[act_slot][tg][b_act * 32 + tig * 8]);
++                        b0_h[nt] = bv.x;
++                        b1_h[nt] = bv.y;
++                        const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
++                        dx0_h[nt] = __low2float(hdx);
++                        dx1_h[nt] = __high2float(hdx);
++                    }
+                 }
+             }
+ #pragma unroll
+@@ -862,7 +901,10 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
+             }
+         }
+         if (p + 1 < p_end) {
+-            if constexpr (ACT_STAGES == 1) {
++            if constexpr (USE_RAW592) {
++                __syncthreads();
++                stage_raw592(p + 1);
++            } else if constexpr (ACT_STAGES == 1) {
+                 __syncthreads();
+                 stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+             }
+@@ -878,10 +920,37 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
+ #endif
+ }
+ 
++template <int BN>
++__device__ __forceinline__ void stage_act_raw592_k512(
++    const uint8_t* xraw_tile, int pair, int tid, size_t xrow_bytes, int T_cur,
++    uint8_t (&s_raw)[BN][592]) {
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
++    static_assert(BN == 16, "stage_act_raw592_k512 requires BN == 16");
++    constexpr int N_IT = (BN * 36 + 255) / 256;
++    const size_t poff = static_cast<size_t>(pair) * 576u;
++#pragma unroll
++    for (int k = 0; k < N_IT; ++k) {
++        const int idx = tid + k * 256;
++        if (idx < BN * 36) {
++            const int tk = (idx * 1821) >> 16; // exact idx/36 for 0 <= idx < 576
++            const int seg = idx - tk * 36;
++            const bool ok = (tk < T_cur);
++            const unsigned sd = static_cast<unsigned>(__cvta_generic_to_shared(&s_raw[tk][seg * 16]));
++            const uint8_t* gs = xraw_tile + static_cast<size_t>(ok ? tk : 0) * xrow_bytes + poff + seg * 16;
++            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
++                         :: "r"(sd), "l"(gs), "r"(ok ? 16 : 0) : "memory");
++        }
++    }
++    tc16_cp_async_commit();
++#else
++    (void)xraw_tile; (void)pair; (void)tid; (void)xrow_bytes; (void)T_cur; (void)s_raw;
++#endif
++}
++
+ // ============================================================================
+ // 3. IQ2_S (22, 82B): K=512 cp.async.cg slab + split SMEM s_grid[2][1024] (NTILES<=4) + 1-barrier DB act
+ // ============================================================================
+-template <int RM, int NTILES, bool SPLIT_K = false>
++template <int RM, int NTILES, bool SPLIT_K = false, bool USE_RAW592 = false>
+ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
+     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
+     int n_in, int n_out, int T, int num_splits = 1, int sibling = 0) {
+@@ -889,6 +958,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
+     constexpr int BM = RM * 16;
+     constexpr int BN = NTILES * 8;
+     constexpr int ACT_STAGES = 1;
++    constexpr int ACT_BN = USE_RAW592 ? 1 : BN;
++    constexpr int RAW_BN = USE_RAW592 ? BN : 1;
+     constexpr bool USE_SMEM_GRID = (NTILES <= 4);
+     const int t_base = static_cast<int>(blockIdx.y) * BN;
+     const int t_rem = T - t_base;
+@@ -911,15 +982,20 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
+     const uintptr_t w_lo = reinterpret_cast<uintptr_t>(weights);
+     const uintptr_t w_hi = w_lo + static_cast<size_t>(n_out) * rbytes;
+     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
++    const uint8_t* const xraw_tile = reinterpret_cast<const uint8_t*>(xq_tile);
++    const size_t xrow_bytes = static_cast<size_t>(nb32) * 36u;
+     float* const y_tile = y + (SPLIT_K ? (static_cast<size_t>(sk) * T + t_base) : static_cast<size_t>(t_base)) * n_out;
+ 
+     __shared__ alignas(16) uint8_t sw[2][BM][STRIDE];
+     __shared__ alignas(16) uint32_t s_grid[USE_SMEM_GRID ? 2048 : 4];
+     __shared__ union {
+         struct {
+-            alignas(16) int8_t xq[ACT_STAGES][BN][528];
+-            alignas(16) __half dx[ACT_STAGES][16][BN];
++            alignas(16) int8_t xq[ACT_STAGES][ACT_BN][528];
++            alignas(16) __half dx[ACT_STAGES][16][ACT_BN];
+         } act;
++        struct {
++            alignas(16) uint8_t raw[RAW_BN][592];
++        } ract;
+         float red[8][BN][17];
+     } u;
+     static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(u) <= 49152u, "k_tc16_iq2s_wide SMEM <= 48 KiB");
+@@ -960,7 +1036,11 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
+     cp_async_slab_wide<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
+     pdl::wait_unless_sibling(sibling);
+     pdl::trigger();
+-    stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
++    if constexpr (USE_RAW592) {
++        stage_act_raw592_k512<RAW_BN>(xraw_tile, p_beg, tid, xrow_bytes, T_cur, u.ract.raw);
++    } else {
++        stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
++    }
+     tc16_cp_async_wait<0>();
+     if (tile_has_edge) fixup_slab_edge<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
+     __syncthreads();
+@@ -989,18 +1069,30 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
+ #pragma unroll
+                 for (int nt = 0; nt < NTILES; ++nt) {
+                     const int t0 = nt * 8 + 2 * tig;
+-                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
+-                    dx0_h[nt] = __low2float(hdx);
+-                    dx1_h[nt] = __high2float(hdx);
++                    if constexpr (USE_RAW592) {
++                        const int boff = b_act * 36;
++                        dx0_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0][boff]));
++                        dx1_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0 + 1][boff]));
++                    } else {
++                        const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
++                        dx0_h[nt] = __low2float(hdx);
++                        dx1_h[nt] = __high2float(hdx);
++                    }
+                 }
+             }
+             uint32_t b0_h[HOIST_N][2];
+             if constexpr (RM > 1) {
+ #pragma unroll
+                 for (int nt = 0; nt < NTILES; ++nt) {
+-                    const int8_t* xrow = &u.act.xq[act_slot][nt * 8 + g][b_act * 32 + col4];
+-                    b0_h[nt][0] = *reinterpret_cast<const uint32_t*>(xrow);
+-                    b0_h[nt][1] = *reinterpret_cast<const uint32_t*>(xrow + 16);
++                    if constexpr (USE_RAW592) {
++                        const uint8_t* xrow = &u.ract.raw[nt * 8 + g][b_act * 36 + 4 + col4];
++                        b0_h[nt][0] = *reinterpret_cast<const uint32_t*>(xrow);
++                        b0_h[nt][1] = *reinterpret_cast<const uint32_t*>(xrow + 16);
++                    } else {
++                        const int8_t* xrow = &u.act.xq[act_slot][nt * 8 + g][b_act * 32 + col4];
++                        b0_h[nt][0] = *reinterpret_cast<const uint32_t*>(xrow);
++                        b0_h[nt][1] = *reinterpret_cast<const uint32_t*>(xrow + 16);
++                    }
+                 }
+             }
+ #pragma unroll
+@@ -1064,7 +1156,10 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
+             }
+         }
+         if (p + 1 < p_end) {
+-            if constexpr (ACT_STAGES == 1) {
++            if constexpr (USE_RAW592) {
++                __syncthreads();
++                stage_act_raw592_k512<RAW_BN>(xraw_tile, p + 1, tid, xrow_bytes, T_cur, u.ract.raw);
++            } else if constexpr (ACT_STAGES == 1) {
+                 __syncthreads();
+                 stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+             }
+@@ -1083,7 +1178,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
+ // ============================================================================
+ // 4. IQ2_XS (17, 74B): K=512 cp.async.cg slab + split SMEM s_grid[2][512] + 1-barrier DB act
+ // ============================================================================
+-template <int RM, int NTILES, bool SPLIT_K = false>
++template <int RM, int NTILES, bool SPLIT_K = false, bool USE_RAW592 = false>
+ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
+     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
+     int n_in, int n_out, int T, int num_splits = 1, int sibling = 0) {
+@@ -1091,7 +1186,9 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
+     constexpr int BM = RM * 16;
+     constexpr int BN = NTILES * 8;
+     // Single stage at T > 8: two stages need 110 registers at RM = 2, which halves the CTAs per SM.
+-    constexpr int ACT_STAGES = (NTILES == 1) ? 2 : 1;
++    constexpr int ACT_STAGES = (USE_RAW592 || NTILES != 1) ? 1 : 2;
++    constexpr int ACT_BN = USE_RAW592 ? 1 : BN;
++    constexpr int RAW_BN = USE_RAW592 ? BN : 1;
+     const int t_base = static_cast<int>(blockIdx.y) * BN;
+     const int t_rem = T - t_base;
+     if (t_rem <= 0) return;
+@@ -1113,6 +1210,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
+     const uintptr_t w_lo = reinterpret_cast<uintptr_t>(weights);
+     const uintptr_t w_hi = w_lo + static_cast<size_t>(n_out) * rbytes;
+     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
++    const uint8_t* const xraw_tile = reinterpret_cast<const uint8_t*>(xq_tile);
++    const size_t xrow_bytes = static_cast<size_t>(nb32) * 36u;
+     float* const y_tile = y + (SPLIT_K ? (static_cast<size_t>(sk) * T + t_base) : static_cast<size_t>(t_base)) * n_out;
+ 
+     __shared__ alignas(16) uint8_t sw[2][BM][STRIDE];
+@@ -1120,9 +1219,12 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
+     __shared__ alignas(16) uint8_t s_ksigns[128];
+     __shared__ union {
+         struct {
+-            alignas(16) int8_t xq[ACT_STAGES][BN][528];
+-            alignas(16) __half dx[ACT_STAGES][16][BN];
++            alignas(16) int8_t xq[ACT_STAGES][ACT_BN][528];
++            alignas(16) __half dx[ACT_STAGES][16][ACT_BN];
+         } act;
++        struct {
++            alignas(16) uint8_t raw[RAW_BN][592];
++        } ract;
+         float red[8][BN][17];
+     } u;
+     static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(s_ksigns) + sizeof(u) <= 49152u, "k_tc16_iq2xs_wide SMEM <= 48 KiB");
+@@ -1162,7 +1264,11 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
+     cp_async_slab_wide<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
+     pdl::wait_unless_sibling(sibling);
+     pdl::trigger();
+-    stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
++    if constexpr (USE_RAW592) {
++        stage_act_raw592_k512<RAW_BN>(xraw_tile, p_beg, tid, xrow_bytes, T_cur, u.ract.raw);
++    } else {
++        stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
++    }
+     tc16_cp_async_wait<0>();
+     if (tile_has_edge) fixup_slab_edge<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
+     __syncthreads();
+@@ -1194,9 +1300,15 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
+ #pragma unroll
+                 for (int nt = 0; nt < NTILES; ++nt) {
+                     const int t0 = nt * 8 + 2 * tig;
+-                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
+-                    dx0_h[nt] = __low2float(hdx);
+-                    dx1_h[nt] = __high2float(hdx);
++                    if constexpr (USE_RAW592) {
++                        const int boff = b_act * 36;
++                        dx0_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0][boff]));
++                        dx1_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0 + 1][boff]));
++                    } else {
++                        const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
++                        dx0_h[nt] = __low2float(hdx);
++                        dx1_h[nt] = __high2float(hdx);
++                    }
+                 }
+             }
+             float d0_r[RM], d1_r[RM];
+@@ -1233,7 +1345,11 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
+ #pragma unroll
+                     for (int nt = 0; nt < NTILES; ++nt) {
+                         const int tg = nt * 8 + g;
+-                        b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + h16 * 16 + col4]);
++                        if constexpr (USE_RAW592) {
++                            b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][b_act * 36 + 4 + h16 * 16 + col4]);
++                        } else {
++                            b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + h16 * 16 + col4]);
++                        }
+                     }
+                 }
+ #pragma unroll
+@@ -1266,7 +1382,10 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
+             }
+         }
+         if (p + 1 < p_end) {
+-            if constexpr (ACT_STAGES == 1) {
++            if constexpr (USE_RAW592) {
++                __syncthreads();
++                stage_act_raw592_k512<RAW_BN>(xraw_tile, p + 1, tid, xrow_bytes, T_cur, u.ract.raw);
++            } else if constexpr (ACT_STAGES == 1) {
+                 __syncthreads();
+                 stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+             }
+@@ -1691,7 +1810,7 @@ __global__ void __launch_bounds__(256) k_tc16_q3k_wide(
+ // ============================================================================
+ // 7. IQ2_XXS (16, 66B): K=512 cp.async.cg slab + split u32 s_grid[2][256] + 1-barrier DB act
+ // ============================================================================
+-template <int RM, int NTILES, bool SPLIT_K = false>
++template <int RM, int NTILES, bool SPLIT_K = false, bool USE_RAW592 = false>
+ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_wide(
+     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
+     int n_in, int n_out, int T, int num_splits = 1, int sibling = 0) {
+@@ -1699,6 +1818,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_wide(
+     constexpr int BM = RM * 16;
+     constexpr int BN = NTILES * 8;
+     constexpr int ACT_STAGES = 1;
++    constexpr int ACT_BN = USE_RAW592 ? 1 : BN;
++    constexpr int RAW_BN = USE_RAW592 ? BN : 1;
+     const int t_base = static_cast<int>(blockIdx.y) * BN;
+     const int t_rem = T - t_base;
+     if (t_rem <= 0) return;
+@@ -1720,6 +1841,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_wide(
+     const uintptr_t w_lo = reinterpret_cast<uintptr_t>(weights);
+     const uintptr_t w_hi = w_lo + static_cast<size_t>(n_out) * rbytes;
+     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
++    const uint8_t* const xraw_tile = reinterpret_cast<const uint8_t*>(xq_tile);
++    const size_t xrow_bytes = static_cast<size_t>(nb32) * 36u;
+     float* const y_tile = y + (SPLIT_K ? (static_cast<size_t>(sk) * T + t_base) : static_cast<size_t>(t_base)) * n_out;
+ 
+     __shared__ alignas(16) uint8_t sw[2][BM][STRIDE];
+@@ -1727,9 +1850,12 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_wide(
+     __shared__ alignas(16) uint8_t s_ksigns[128];
+     __shared__ union {
+         struct {
+-            alignas(16) int8_t xq[ACT_STAGES][BN][528];
+-            alignas(16) __half dx[ACT_STAGES][16][BN];
++            alignas(16) int8_t xq[ACT_STAGES][ACT_BN][528];
++            alignas(16) __half dx[ACT_STAGES][16][ACT_BN];
+         } act;
++        struct {
++            alignas(16) uint8_t raw[RAW_BN][592];
++        } ract;
+         float red[8][BN][17];
+     } u;
+     static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(s_ksigns) + sizeof(u) <= 49152u, "k_tc16_iq2xxs_wide SMEM <= 48 KiB");
+@@ -1769,7 +1895,11 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_wide(
+     cp_async_slab_wide<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
+     pdl::wait_unless_sibling(sibling);
+     pdl::trigger();
+-    stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
++    if constexpr (USE_RAW592) {
++        stage_act_raw592_k512<RAW_BN>(xraw_tile, p_beg, tid, xrow_bytes, T_cur, u.ract.raw);
++    } else {
++        stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
++    }
+     tc16_cp_async_wait<0>();
+     if (tile_has_edge) fixup_slab_edge<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
+     __syncthreads();
+@@ -1797,13 +1927,21 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_wide(
+ #pragma unroll
+                 for (int nt = 0; nt < NTILES; ++nt) {
+                     const int tg = nt * 8 + g;
+-                    const uint2 bv = *reinterpret_cast<const uint2*>(&u.act.xq[act_slot][tg][b_act * 32 + tig * 8]);
+-                    b0_h[nt] = bv.x;
+-                    b1_h[nt] = bv.y;
+                     const int t0 = nt * 8 + 2 * tig;
+-                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
+-                    dx0_h[nt] = __low2float(hdx);
+-                    dx1_h[nt] = __high2float(hdx);
++                    if constexpr (USE_RAW592) {
++                        const int boff = b_act * 36;
++                        b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][boff + 4 + tig * 8]);
++                        b1_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][boff + 4 + tig * 8 + 4]);
++                        dx0_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0][boff]));
++                        dx1_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0 + 1][boff]));
++                    } else {
++                        const uint2 bv = *reinterpret_cast<const uint2*>(&u.act.xq[act_slot][tg][b_act * 32 + tig * 8]);
++                        b0_h[nt] = bv.x;
++                        b1_h[nt] = bv.y;
++                        const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
++                        dx0_h[nt] = __low2float(hdx);
++                        dx1_h[nt] = __high2float(hdx);
++                    }
+                 }
+             }
+ #pragma unroll
+@@ -1851,7 +1989,10 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_wide(
+             }
+         }
+         if (p + 1 < p_end) {
+-            if constexpr (ACT_STAGES == 1) {
++            if constexpr (USE_RAW592) {
++                __syncthreads();
++                stage_act_raw592_k512<RAW_BN>(xraw_tile, p + 1, tid, xrow_bytes, T_cur, u.ract.raw);
++            } else if constexpr (ACT_STAGES == 1) {
+                 __syncthreads();
+                 stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+             }
+@@ -2019,7 +2160,7 @@ __global__ void __launch_bounds__(256) k_tc16_q2_0_wide(
+ // ============================================================================
+ // 9. IQ4_XS (23, 136B): K=512 exact 16B cp.async.cg (272B) + 1-barrier DB act
+ // ============================================================================
+-template <int RM, int NTILES, bool SPLIT_K = false>
++template <int RM, int NTILES, bool SPLIT_K = false, bool USE_RAW592 = false>
+ __global__ void __launch_bounds__(256) k_tc16_iq4xs_wide(
+     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
+     int n_in, int n_out, int T, int num_splits = 1, int sibling = 0) {
+@@ -2027,7 +2168,9 @@ __global__ void __launch_bounds__(256) k_tc16_iq4xs_wide(
+     constexpr int BM = RM * 16;
+     constexpr int BN = NTILES * 8;
+     // A second activation stage saves a barrier but costs ~9 KiB SMEM and enough registers to lose a CTA/SM.
+-    constexpr int ACT_STAGES = (NTILES == 1) ? 2 : 1;
++    constexpr int ACT_STAGES = (USE_RAW592 || NTILES != 1) ? 1 : 2;
++    constexpr int ACT_BN = USE_RAW592 ? 1 : BN;
++    constexpr int RAW_BN = USE_RAW592 ? BN : 1;
+     const int t_base = static_cast<int>(blockIdx.y) * BN;
+     const int t_rem = T - t_base;
+     if (t_rem <= 0) return;
+@@ -2045,14 +2188,19 @@ __global__ void __launch_bounds__(256) k_tc16_iq4xs_wide(
+     const int p_end = SPLIT_K ? min(pairs, p_beg + p_per) : pairs;
+     const size_t rbytes = static_cast<size_t>(pairs) * PAIR_BYTES;
+     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
++    const uint8_t* const xraw_tile = reinterpret_cast<const uint8_t*>(xq_tile);
++    const size_t xrow_bytes = static_cast<size_t>(nb32) * 36u;
+     float* const y_tile = y + (SPLIT_K ? (static_cast<size_t>(sk) * T + t_base) : static_cast<size_t>(t_base)) * n_out;
+ 
+     __shared__ alignas(16) uint8_t sw[2][BM][PAIR_BYTES];
+     __shared__ union {
+         struct {
+-            alignas(16) int8_t xq[ACT_STAGES][BN][528];
+-            alignas(16) __half dx[ACT_STAGES][16][BN];
++            alignas(16) int8_t xq[ACT_STAGES][ACT_BN][528];
++            alignas(16) __half dx[ACT_STAGES][16][ACT_BN];
+         } act;
++        struct {
++            alignas(16) uint8_t raw[RAW_BN][592];
++        } ract;
+         float red[8][BN][17];
+     } u;
+     static_assert(sizeof(sw) + sizeof(u) <= 49152u, "k_tc16_iq4xs_wide SMEM <= 48 KiB");
+@@ -2080,7 +2228,11 @@ __global__ void __launch_bounds__(256) k_tc16_iq4xs_wide(
+     cp_async_exact_wide<RM, PAIR_BYTES, 17>(sw[0], weights, rbytes, m0, n_out, p_beg, tid);
+     pdl::wait_unless_sibling(sibling);
+     pdl::trigger();
+-    stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
++    if constexpr (USE_RAW592) {
++        stage_act_raw592_k512<RAW_BN>(xraw_tile, p_beg, tid, xrow_bytes, T_cur, u.ract.raw);
++    } else {
++        stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
++    }
+     tc16_cp_async_wait<0>();
+     __syncthreads();
+ 
+@@ -2106,12 +2258,20 @@ __global__ void __launch_bounds__(256) k_tc16_iq4xs_wide(
+ #pragma unroll
+                 for (int nt = 0; nt < NTILES; ++nt) {
+                     const int tg = nt * 8 + g;
+-                    b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + tig * 4]);
+-                    b1_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + 16 + tig * 4]);
+                     const int t0 = nt * 8 + 2 * tig;
+-                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
+-                    dx0_h[nt] = __low2float(hdx);
+-                    dx1_h[nt] = __high2float(hdx);
++                    if constexpr (USE_RAW592) {
++                        const int boff = b_act * 36;
++                        b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][boff + 4 + tig * 4]);
++                        b1_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][boff + 4 + 16 + tig * 4]);
++                        dx0_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0][boff]));
++                        dx1_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0 + 1][boff]));
++                    } else {
++                        b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + tig * 4]);
++                        b1_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + 16 + tig * 4]);
++                        const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
++                        dx0_h[nt] = __low2float(hdx);
++                        dx1_h[nt] = __high2float(hdx);
++                    }
+                 }
+             }
+ #pragma unroll
+@@ -2162,7 +2322,10 @@ __global__ void __launch_bounds__(256) k_tc16_iq4xs_wide(
+             }
+         }
+         if (p + 1 < p_end) {
+-            if constexpr (ACT_STAGES == 1) {
++            if constexpr (USE_RAW592) {
++                __syncthreads();
++                stage_act_raw592_k512<RAW_BN>(xraw_tile, p + 1, tid, xrow_bytes, T_cur, u.ract.raw);
++            } else if constexpr (ACT_STAGES == 1) {
+                 __syncthreads();
+                 stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+             }
+@@ -3715,6 +3878,12 @@ inline bool launch_tc16_wide(int qtype, const void* weights, const void* x_q8_1,
+     return cudaGetLastError() == cudaSuccess; \
+ } while (0)
+ 
++    static const int raw592_mask = []() {
++        const char* e = std::getenv("GLIMMER_RAW592_MASK");
++        return (e && e[0]) ? std::atoi(e) : 27; // default 27 = IQ3_S|IQ3_XXS|IQ2_XS|IQ2_S (proven fastest on SM120a)
++    }();
++    const bool raw592_big = (bm >= 32 && T > 8 && T <= 16 && (K >= 19968 || N >= 19968) && tc16_current_sm_version() >= 120);
++
+     switch (qtype) {
+     case 8:
+         if (!a16) return false;
+@@ -3735,15 +3904,29 @@ inline bool launch_tc16_wide(int qtype, const void* weights, const void* x_q8_1,
+         LAUNCH_W_MAX32_1P64(wide::k_tc16_q6k_wide);
+     case 16:
+         if (!k512 || tc16_current_sm_version() == 89) return false;
++        if (raw592_big && (raw592_mask & 4)) {
++            pdl::launch(wide::k_tc16_iq2xxs_wide<2, 2, false, true>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
++            return cudaGetLastError() == cudaSuccess;
++        }
+         LAUNCH_W_MAX32_1P64_SK(wide::k_tc16_iq2xxs_wide);
+     case 17:
+         if (!k512) return false;
++        if (raw592_big && (raw592_mask & 8)) {
++            pdl::launch(wide::k_tc16_iq2xs_wide<2, 2, false, true>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
++            return cudaGetLastError() == cudaSuccess;
++        }
+         LAUNCH_W_MAX32_1P64_SK(wide::k_tc16_iq2xs_wide);
+     case 18:
+         if (!k512 || tc16_current_sm_version() == 89) return false;
+         if (bm >= 32) {
+             if (T <= 8)       pdl::launch(wide::k_tc16_iq3_wide<18, 2, 1, false>, dim3(gx32, 1), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
+-            else if (T <= 16) pdl::launch(wide::k_tc16_iq3_wide<18, 2, 2, false>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
++            else if (T <= 16) {
++                if (raw592_big && (raw592_mask & 2)) {
++                    pdl::launch(wide::k_tc16_iq3_wide<18, 2, 2, false, true>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
++                } else {
++                    pdl::launch(wide::k_tc16_iq3_wide<18, 2, 2, false>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
++                }
++            }
+             else if (T <= 32) pdl::launch(wide::k_tc16_iq3_wide<18, 2, 4, false>, dim3(gx32, 1), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
+             else              pdl::launch(wide::k_tc16_iq3_wide<18, 2, 2, false>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
+         } else {
+@@ -3760,7 +3943,13 @@ inline bool launch_tc16_wide(int qtype, const void* weights, const void* x_q8_1,
+         if (!k512 || tc16_current_sm_version() == 89) return false;
+         if (bm >= 32) {
+             if (T <= 8)       pdl::launch(wide::k_tc16_iq3_wide<21, 2, 1, false>, dim3(gx32, 1), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
+-            else if (T <= 16) pdl::launch(wide::k_tc16_iq3_wide<21, 2, 2, false>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
++            else if (T <= 16) {
++                if (raw592_big && (raw592_mask & 1)) {
++                    pdl::launch(wide::k_tc16_iq3_wide<21, 2, 2, false, true>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
++                } else {
++                    pdl::launch(wide::k_tc16_iq3_wide<21, 2, 2, false>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
++                }
++            }
+             else if (T <= 32) pdl::launch(wide::k_tc16_iq3_wide<21, 2, 4, false>, dim3(gx32, 1), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
+             else              pdl::launch(wide::k_tc16_iq3_wide<21, 2, 2, false>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
+         } else {
+@@ -3772,9 +3961,17 @@ inline bool launch_tc16_wide(int qtype, const void* weights, const void* x_q8_1,
+         return cudaGetLastError() == cudaSuccess;
+     case 22:
+         if (!k512) return false;
++        if (raw592_big && (raw592_mask & 16)) {
++            pdl::launch(wide::k_tc16_iq2s_wide<2, 2, false, true>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
++            return cudaGetLastError() == cudaSuccess;
++        }
+         LAUNCH_W_MAX32_1P64_SK(wide::k_tc16_iq2s_wide);
+     case 23:
+         if (!k512 || !a16) return false;
++        if (raw592_big && (raw592_mask & 32)) {
++            pdl::launch(wide::k_tc16_iq4xs_wide<2, 2, false, true>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1, sib);
++            return cudaGetLastError() == cudaSuccess;
++        }
+         LAUNCH_W_NT2_1P64_SK(wide::k_tc16_iq4xs_wide);
+     case 29:
+         if (!k512 || !a16) return false;

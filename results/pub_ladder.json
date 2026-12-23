@@ -1,0 +1,489 @@
+{
+  "timestamp": "2026-12-23 14:41:20",
+  "models": {
+    "uncensored-rco-q8emb.gguf": [
+      {
+        "stage": "s0_ar_t1",
+        "model": "uncensored-rco-q8emb.gguf",
+        "exe": "D:\\LLM\\Muse5070\\Strata\\strata-glimmer.exe",
+        "use_draft": false,
+        "elastic": 1,
+        "vram_gib": 10.1,
+        "gpu_emb": 1,
+        "cond_ready": 0,
+        "cond_line": "",
+        "avg_tok_s": 65.03,
+        "avg_ms_r": 15.271,
+        "avg_emit": 1.0,
+        "per_prompt": {
+          "math": {
+            "tok_s_med": 65.39,
+            "tok_s_std": 0.03,
+            "ms_med": 14.993,
+            "emit_med": 1.0,
+            "rep_same": true
+          },
+          "python": {
+            "tok_s_med": 64.9,
+            "tok_s_std": 0.03,
+            "ms_med": 15.378,
+            "emit_med": 1.0,
+            "rep_same": true
+          },
+          "explain": {
+            "tok_s_med": 64.98,
+            "tok_s_std": 0.02,
+            "ms_med": 15.347,
+            "emit_med": 1.0,
+            "rep_same": true
+          },
+          "refactor": {
+            "tok_s_med": 64.85,
+            "tok_s_std": 0.04,
+            "ms_med": 15.367,
+            "emit_med": 1.0,
+            "rep_same": true
+          }
+        },
+        "rep_same": true,
+        "ok": true,
+        "hash": "3210f771",
+        "load_s": 6.2
+      },
+      {
+        "stage": "s1_stock",
+        "model": "uncensored-rco-q8emb.gguf",
+        "exe": "D:\\LLM\\Muse5070\\Strata\\strata-glimmer.stock-0.1.91.exe",
+        "use_draft": true,
+        "elastic": 0,
+        "vram_gib": 12.79,
+        "gpu_emb": 1,
+        "cond_ready": 1,
+        "cond_line": "[glimmer] cond_loop ready (pdl=1)",
+        "avg_tok_s": 161.46,
+        "avg_ms_r": 30.652,
+        "avg_emit": 4.948,
+        "per_prompt": {
+          "math": {
+            "tok_s_med": 198.42,
+            "tok_s_std": 0.15,
+            "ms_med": 27.999,
+            "emit_med": 5.667,
+            "rep_same": true
+          },
+          "python": {
+            "tok_s_med": 197.99,
+            "tok_s_std": 0.16,
+            "ms_med": 31.474,
+            "emit_med": 6.244,
+            "rep_same": true
+          },
+          "explain": {
+            "tok_s_med": 76.2,
+            "tok_s_std": 0.03,
+            "ms_med": 31.763,
+            "emit_med": 2.427,
+            "rep_same": true
+          },
+          "refactor": {
+            "tok_s_med": 173.21,
+            "tok_s_std": 0.06,
+            "ms_med": 31.373,
+            "emit_med": 5.453,
+            "rep_same": true
+          }
+        },
+        "rep_same": true,
+        "ok": true,
+        "hash": "7d33b3e9",
+        "load_s": 14.4
+      },
+      {
+        "stage": "s2_ultrav1",
+        "model": "uncensored-rco-q8emb.gguf",
+        "exe": "D:\\LLM\\Muse5070\\Strata\\strata-glimmer.ultra-v1.exe",
+        "use_draft": true,
+        "elastic": 1,
+        "vram_gib": 11.93,
+        "gpu_emb": 1,
+        "cond_ready": 1,
+        "cond_line": "[glimmer] cond_loop ready (pdl=1)",
+        "avg_tok_s": 206.17,
+        "avg_ms_r": 24.024,
+        "avg_emit": 4.946,
+        "per_prompt": {
+          "math": {
+            "tok_s_med": 255.32,
+            "tok_s_std": 1.13,
+            "ms_med": 21.759,
+            "emit_med": 5.667,
+            "rep_same": true
+          },
+          "python": {
+            "tok_s_med": 251.75,
+            "tok_s_std": 0.09,
+            "ms_med": 24.754,
+            "emit_med": 6.244,
+            "rep_same": true
+          },
+          "explain": {
+            "tok_s_med": 96.55,
+            "tok_s_std": 0.04,
+            "ms_med": 25.002,
+            "emit_med": 2.42,
+            "rep_same": true
+          },
+          "refactor": {
+            "tok_s_med": 221.05,
+            "tok_s_std": 0.25,
+            "ms_med": 24.583,
+            "emit_med": 5.453,
+            "rep_same": true
+          }
+        },
+        "rep_same": true,
+        "ok": true,
+        "hash": "c4e9a7b2",
+        "load_s": 13.9
+      },
+      {
+        "stage": "s3_ultrav3",
+        "model": "uncensored-rco-q8emb.gguf",
+        "exe": "D:\\LLM\\Muse5070\\Strata\\strata-glimmer.ultra-v3.exe",
+        "use_draft": true,
+        "elastic": 1,
+        "vram_gib": 11.93,
+        "gpu_emb": 1,
+        "cond_ready": 1,
+        "cond_line": "[glimmer] cond_loop ready (pdl=1, tree16=1, tau=1.75)",
+        "avg_tok_s": 235.94,
+        "avg_ms_r": 23.914,
+        "avg_emit": 5.658,
+        "per_prompt": {
+          "math": {
+            "tok_s_med": 255.22,
+            "tok_s_std": 1.17,
+            "ms_med": 21.767,
+            "emit_med": 5.667,
+            "rep_same": true
+          },
+          "python": {
+            "tok_s_med": 285.06,
+            "tok_s_std": 0.85,
+            "ms_med": 24.556,
+            "emit_med": 7.014,
+            "rep_same": true
+          },
+          "explain": {
+            "tok_s_med": 114.4,
+            "tok_s_std": 0.34,
+            "ms_med": 24.863,
+            "emit_med": 2.852,
+            "rep_same": true
+          },
+          "refactor": {
+            "tok_s_med": 289.06,
+            "tok_s_std": 0.3,
+            "ms_med": 24.47,
+            "emit_med": 7.098,
+            "rep_same": true
+          }
+        },
+        "rep_same": true,
+        "ok": true,
+        "hash": "0845bd17",
+        "load_s": 8.2
+      },
+      {
+        "stage": "s4_ultrav4",
+        "model": "uncensored-rco-q8emb.gguf",
+        "exe": "D:\\LLM\\Muse5070\\Strata\\strata-glimmer.exe",
+        "use_draft": true,
+        "elastic": 1,
+        "vram_gib": 11.93,
+        "gpu_emb": 1,
+        "cond_ready": 1,
+        "cond_line": "[glimmer] cond_loop ready (pdl=1, tree16=1, tau0=1.75, tau=1.75, gamma=1.000, rho=1.000, dev_suf=0)",
+        "avg_tok_s": 244.44,
+        "avg_ms_r": 23.619,
+        "avg_emit": 5.792,
+        "per_prompt": {
+          "math": {
+            "tok_s_med": 259.22,
+            "tok_s_std": 0.11,
+            "ms_med": 21.432,
+            "emit_med": 5.667,
+            "rep_same": true
+          },
+          "python": {
+            "tok_s_med": 279.28,
+            "tok_s_std": 0.66,
+            "ms_med": 24.396,
+            "emit_med": 6.827,
+            "rep_same": true
+          },
+          "explain": {
+            "tok_s_med": 125.6,
+            "tok_s_std": 0.07,
+            "ms_med": 24.569,
+            "emit_med": 3.094,
+            "rep_same": true
+          },
+          "refactor": {
+            "tok_s_med": 313.64,
+            "tok_s_std": 0.4,
+            "ms_med": 24.08,
+            "emit_med": 7.579,
+            "rep_same": true
+          }
+        },
+        "rep_same": true,
+        "ok": true,
+        "hash": "608298fa",
+        "load_s": 11.2
+      }
+    ],
+    "ora-q8emb.gguf": [
+      {
+        "stage": "s0_ar_t1",
+        "model": "ora-q8emb.gguf",
+        "exe": "D:\\LLM\\Muse5070\\Strata\\strata-glimmer.exe",
+        "use_draft": false,
+        "elastic": 1,
+        "vram_gib": 10.12,
+        "gpu_emb": 1,
+        "cond_ready": 0,
+        "cond_line": "",
+        "avg_tok_s": 63.75,
+        "avg_ms_r": 15.583,
+        "avg_emit": 1.0,
+        "per_prompt": {
+          "math": {
+            "tok_s_med": 64.16,
+            "tok_s_std": 0.06,
+            "ms_med": 15.302,
+            "emit_med": 1.0,
+            "rep_same": true
+          },
+          "python": {
+            "tok_s_med": 63.59,
+            "tok_s_std": 0.04,
+            "ms_med": 15.695,
+            "emit_med": 1.0,
+            "rep_same": true
+          },
+          "explain": {
+            "tok_s_med": 63.71,
+            "tok_s_std": 0.02,
+            "ms_med": 15.645,
+            "emit_med": 1.0,
+            "rep_same": true
+          },
+          "refactor": {
+            "tok_s_med": 63.54,
+            "tok_s_std": 0.01,
+            "ms_med": 15.689,
+            "emit_med": 1.0,
+            "rep_same": true
+          }
+        },
+        "rep_same": true,
+        "ok": true,
+        "hash": "dafad70e",
+        "load_s": 11.2
+      },
+      {
+        "stage": "s1_stock",
+        "model": "ora-q8emb.gguf",
+        "exe": "D:\\LLM\\Muse5070\\Strata\\strata-glimmer.stock-0.1.91.exe",
+        "use_draft": true,
+        "elastic": 0,
+        "vram_gib": 12.81,
+        "gpu_emb": 1,
+        "cond_ready": 1,
+        "cond_line": "[glimmer] cond_loop ready (pdl=1)",
+        "avg_tok_s": 168.88,
+        "avg_ms_r": 31.087,
+        "avg_emit": 5.255,
+        "per_prompt": {
+          "math": {
+            "tok_s_med": 203.42,
+            "tok_s_std": 0.19,
+            "ms_med": 28.602,
+            "emit_med": 5.909,
+            "rep_same": true
+          },
+          "python": {
+            "tok_s_med": 210.31,
+            "tok_s_std": 0.33,
+            "ms_med": 31.556,
+            "emit_med": 6.649,
+            "rep_same": true
+          },
+          "explain": {
+            "tok_s_med": 73.94,
+            "tok_s_std": 0.02,
+            "ms_med": 31.811,
+            "emit_med": 2.358,
+            "rep_same": true
+          },
+          "refactor": {
+            "tok_s_med": 187.83,
+            "tok_s_std": 0.53,
+            "ms_med": 32.379,
+            "emit_med": 6.102,
+            "rep_same": true
+          }
+        },
+        "rep_same": true,
+        "ok": true,
+        "hash": "2dd0600c",
+        "load_s": 9.4
+      },
+      {
+        "stage": "s2_ultrav1",
+        "model": "ora-q8emb.gguf",
+        "exe": "D:\\LLM\\Muse5070\\Strata\\strata-glimmer.ultra-v1.exe",
+        "use_draft": true,
+        "elastic": 1,
+        "vram_gib": 11.95,
+        "gpu_emb": 1,
+        "cond_ready": 1,
+        "cond_line": "[glimmer] cond_loop ready (pdl=1)",
+        "avg_tok_s": 216.51,
+        "avg_ms_r": 24.326,
+        "avg_emit": 5.273,
+        "per_prompt": {
+          "math": {
+            "tok_s_med": 261.54,
+            "tok_s_std": 1.21,
+            "ms_med": 22.246,
+            "emit_med": 5.909,
+            "rep_same": true
+          },
+          "python": {
+            "tok_s_med": 273.39,
+            "tok_s_std": 0.55,
+            "ms_med": 24.594,
+            "emit_med": 6.737,
+            "rep_same": true
+          },
+          "explain": {
+            "tok_s_med": 94.34,
+            "tok_s_std": 0.25,
+            "ms_med": 24.779,
+            "emit_med": 2.344,
+            "rep_same": true
+          },
+          "refactor": {
+            "tok_s_med": 236.78,
+            "tok_s_std": 0.78,
+            "ms_med": 25.685,
+            "emit_med": 6.102,
+            "rep_same": true
+          }
+        },
+        "rep_same": true,
+        "ok": true,
+        "hash": "2dd0600c",
+        "load_s": 8.6
+      },
+      {
+        "stage": "s3_ultrav3",
+        "model": "ora-q8emb.gguf",
+        "exe": "D:\\LLM\\Muse5070\\Strata\\strata-glimmer.ultra-v3.exe",
+        "use_draft": true,
+        "elastic": 1,
+        "vram_gib": 11.95,
+        "gpu_emb": 1,
+        "cond_ready": 1,
+        "cond_line": "[glimmer] cond_loop ready (pdl=1, tree16=1, tau=1.75)",
+        "avg_tok_s": 253.94,
+        "avg_ms_r": 24.854,
+        "avg_emit": 6.304,
+        "per_prompt": {
+          "math": {
+            "tok_s_med": 318.79,
+            "tok_s_std": 0.97,
+            "ms_med": 21.609,
+            "emit_med": 7.0,
+            "rep_same": true
+          },
+          "python": {
+            "tok_s_med": 291.12,
+            "tok_s_std": 0.31,
+            "ms_med": 25.439,
+            "emit_med": 7.42,
+            "rep_same": true
+          },
+          "explain": {
+            "tok_s_med": 130.98,
+            "tok_s_std": 0.08,
+            "ms_med": 25.265,
+            "emit_med": 3.32,
+            "rep_same": true
+          },
+          "refactor": {
+            "tok_s_med": 274.87,
+            "tok_s_std": 0.26,
+            "ms_med": 27.104,
+            "emit_med": 7.475,
+            "rep_same": true
+          }
+        },
+        "rep_same": true,
+        "ok": true,
+        "hash": "8e03ab40",
+        "load_s": 8.4
+      },
+      {
+        "stage": "s4_ultrav4",
+        "model": "ora-q8emb.gguf",
+        "exe": "D:\\LLM\\Muse5070\\Strata\\strata-glimmer.exe",
+        "use_draft": true,
+        "elastic": 1,
+        "vram_gib": 11.95,
+        "gpu_emb": 1,
+        "cond_ready": 1,
+        "cond_line": "[glimmer] cond_loop ready (pdl=1, tree16=1, tau0=1.75, tau=1.75, gamma=1.000, rho=1.000, dev_suf=0)",
+        "avg_tok_s": 252.55,
+        "avg_ms_r": 24.523,
+        "avg_emit": 6.178,
+        "per_prompt": {
+          "math": {
+            "tok_s_med": 339.4,
+            "tok_s_std": 1.75,
+            "ms_med": 20.952,
+            "emit_med": 7.222,
+            "rep_same": true
+          },
+          "python": {
+            "tok_s_med": 267.03,
+            "tok_s_std": 0.46,
+            "ms_med": 26.215,
+            "emit_med": 7.014,
+            "rep_same": true
+          },
+          "explain": {
+            "tok_s_med": 122.35,
+            "tok_s_std": 0.38,
+            "ms_med": 24.454,
+            "emit_med": 3.0,
+            "rep_same": true
+          },
+          "refactor": {
+            "tok_s_med": 281.43,
+            "tok_s_std": 0.33,
+            "ms_med": 26.472,
+            "emit_med": 7.475,
+            "rep_same": true
+          }
+        },
+        "rep_same": true,
+        "ok": true,
+        "hash": "55a28d06",
+        "load_s": 14.8
+      }
+    ]
+  }
+}

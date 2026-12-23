@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="440" viewBox="0 0 880 440">
+  <title>5-Stage System Progression Ladder on RTX 5070 Ti 16 GB</title>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #111827; }
+    .title { font-size: 18px; font-weight: 700; }
+    .sub { font-size: 12px; fill: #4b5563; }
+    .axis { font-size: 11px; fill: #374151; }
+    .val { font-size: 11px; font-weight: 700; }
+    .small { font-size: 10px; fill: #4b5563; }
+    .grid { stroke: #e5e7eb; stroke-width: 1; }
+  </style>
+  <rect x="0" y="0" width="880" height="440" fill="#ffffff" rx="8"/>
+  <text x="72" y="34" class="title">Figure 1: End-to-End Decode Progression on RTX 5070 Ti 16 GB (Muse Glimmer 1.5 30B)</text>
+  <text x="72" y="54" class="sub">3-rep median across 4-prompt bench.py suite (512 tok, low effort, greedy T=0, ok=True, rep_same=True). VRAM drops 12.81 → 11.95 GiB (-0.86 GiB).</text>
+  <rect x="590" y="64" width="12" height="12" fill="#2563eb" rx="2"/><text x="608" y="74" class="axis">ora-q8emb (3.1bpw)</text>
+  <rect x="728" y="64" width="12" height="12" fill="#0d9488" rx="2"/><text x="746" y="74" class="axis">uncensored-rco-q8emb</text>
+  <line x1="72" y1="351.0" x2="842" y2="351.0" class="grid"/>
+  <text x="64" y="355.0" text-anchor="end" class="axis">0</text>
+  <line x1="72" y1="306.8" x2="842" y2="306.8" class="grid"/>
+  <text x="64" y="310.8" text-anchor="end" class="axis">50</text>
+  <line x1="72" y1="262.7" x2="842" y2="262.7" class="grid"/>
+  <text x="64" y="266.7" text-anchor="end" class="axis">100</text>
+  <line x1="72" y1="218.5" x2="842" y2="218.5" class="grid"/>
+  <text x="64" y="222.5" text-anchor="end" class="axis">150</text>
+  <line x1="72" y1="174.3" x2="842" y2="174.3" class="grid"/>
+  <text x="64" y="178.3" text-anchor="end" class="axis">200</text>
+  <line x1="72" y1="130.2" x2="842" y2="130.2" class="grid"/>
+  <text x="64" y="134.2" text-anchor="end" class="axis">250</text>
+  <line x1="72" y1="86.0" x2="842" y2="86.0" class="grid"/>
+  <text x="64" y="90.0" text-anchor="end" class="axis">300</text>
+  <text x="20" y="218.5" transform="rotate(-90 20 218.5)" text-anchor="middle" class="axis">Decode Speed (tok/s)</text>
+  <rect x="102.0" y="294.7" width="44" height="56.3" fill="#2563eb" rx="3"/>
+  <text x="124.0" y="288.7" text-anchor="middle" class="val" fill="#1d4ed8">63.8</text>
+  <rect x="152.0" y="293.6" width="44" height="57.4" fill="#0d9488" rx="3"/>
+  <text x="174.0" y="287.6" text-anchor="middle" class="val" fill="#0f766e">65.0</text>
+  <text x="149.0" y="369.0" text-anchor="middle" class="axis" style="font-weight:600">Autoregressive</text>
+  <text x="149.0" y="384.0" text-anchor="middle" class="small">T=1 (no draft)</text>
+  <text x="149.0" y="399.0" text-anchor="middle" class="small">10.12 GiB</text>
+  <rect x="256.0" y="201.8" width="44" height="149.2" fill="#2563eb" rx="3"/>
+  <text x="278.0" y="195.8" text-anchor="middle" class="val" fill="#1d4ed8">168.9</text>
+  <text x="278.0" y="216.8" text-anchor="middle" class="small" style="fill:#ffffff;font-weight:700">2.65x</text>
+  <rect x="306.0" y="208.4" width="44" height="142.6" fill="#0d9488" rx="3"/>
+  <text x="328.0" y="202.4" text-anchor="middle" class="val" fill="#0f766e">161.5</text>
+  <text x="328.0" y="223.4" text-anchor="middle" class="small" style="fill:#ffffff;font-weight:700">2.48x</text>
+  <text x="303.0" y="369.0" text-anchor="middle" class="axis" style="font-weight:600">Stock Strata</text>
+  <text x="303.0" y="384.0" text-anchor="middle" class="small">0.1.91 + DFlash2</text>
+  <text x="303.0" y="399.0" text-anchor="middle" class="small">12.81 GiB</text>
+  <rect x="410.0" y="159.7" width="44" height="191.3" fill="#2563eb" rx="3"/>
+  <text x="432.0" y="153.7" text-anchor="middle" class="val" fill="#1d4ed8">216.5</text>
+  <text x="432.0" y="174.7" text-anchor="middle" class="small" style="fill:#ffffff;font-weight:700">3.40x</text>
+  <rect x="460.0" y="168.9" width="44" height="182.1" fill="#0d9488" rx="3"/>
+  <text x="482.0" y="162.9" text-anchor="middle" class="val" fill="#0f766e">206.2</text>
+  <text x="482.0" y="183.9" text-anchor="middle" class="small" style="fill:#ffffff;font-weight:700">3.17x</text>
+  <text x="457.0" y="369.0" text-anchor="middle" class="axis" style="font-weight:600">Ultra v1</text>
+  <text x="457.0" y="384.0" text-anchor="middle" class="small">SM120a + PDL</text>
+  <text x="457.0" y="399.0" text-anchor="middle" class="small">11.95 GiB</text>
+  <rect x="564.0" y="126.7" width="44" height="224.3" fill="#2563eb" rx="3"/>
+  <text x="586.0" y="120.7" text-anchor="middle" class="val" fill="#1d4ed8">253.9</text>
+  <text x="586.0" y="141.7" text-anchor="middle" class="small" style="fill:#ffffff;font-weight:700">3.98x</text>
+  <rect x="614.0" y="142.6" width="44" height="208.4" fill="#0d9488" rx="3"/>
+  <text x="636.0" y="136.6" text-anchor="middle" class="val" fill="#0f766e">235.9</text>
+  <text x="636.0" y="157.6" text-anchor="middle" class="small" style="fill:#ffffff;font-weight:700">3.63x</text>
+  <text x="611.0" y="369.0" text-anchor="middle" class="axis" style="font-weight:600">Ultra v3</text>
+  <text x="611.0" y="384.0" text-anchor="middle" class="small">+ Tree-16 v1</text>
+  <text x="611.0" y="399.0" text-anchor="middle" class="small">11.95 GiB</text>
+  <rect x="718.0" y="127.9" width="44" height="223.1" fill="#2563eb" rx="3"/>
+  <text x="740.0" y="121.9" text-anchor="middle" class="val" fill="#1d4ed8">252.6</text>
+  <text x="740.0" y="142.9" text-anchor="middle" class="small" style="fill:#ffffff;font-weight:700">3.96x</text>
+  <rect x="768.0" y="135.1" width="44" height="215.9" fill="#0d9488" rx="3"/>
+  <text x="790.0" y="129.1" text-anchor="middle" class="val" fill="#0f766e">244.4</text>
+  <text x="790.0" y="150.1" text-anchor="middle" class="small" style="fill:#ffffff;font-weight:700">3.76x</text>
+  <text x="765.0" y="369.0" text-anchor="middle" class="axis" style="font-weight:600">Ultra v4</text>
+  <text x="765.0" y="384.0" text-anchor="middle" class="small">+ Raw-592 + Parity</text>
+  <text x="765.0" y="399.0" text-anchor="middle" class="small">11.95 GiB</text>
+  <line x1="72" y1="351" x2="842" y2="351" stroke="#374151" stroke-width="1.2"/>
+</svg>
