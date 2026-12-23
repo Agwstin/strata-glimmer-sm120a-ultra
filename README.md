@@ -1,6 +1,6 @@
 # Strata Glimmer SM120a Ultra v4 — 250+ tok/s Local 30B Inference on RTX 5070 Ti 16 GB (0 Extra VRAM)
 
-> **Built on top of [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT License).** Engine fork branch: **[Agwstin/Strata @ eat/glimmer-sm120a-ultra-v4](https://github.com/Agwstin/Strata/tree/feat/glimmer-sm120a-ultra-v4)**. All patches, benchmarks, raw JSON logs, and negative results are open and reproducible.
+> **Built on top of [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT License).** Engine fork branch: **[Agwstin/Strata @ feat/glimmer-sm120a-ultra-v4](https://github.com/Agwstin/Strata/tree/feat/glimmer-sm120a-ultra-v4)** | Compiled 5-page paper: **[paper.pdf](paper.pdf)**. All patches, benchmarks, raw JSON logs, and negative results are open and reproducible.
 
 ![5-Stage Progression Ladder](figures/fig1_progression_ladder.svg)
 
@@ -26,12 +26,16 @@
 4. **SM120a Kernel & Draft Cleanup:** PDL sibling projection overlap, codeword-ownership IQ decoding, `<2,4>` BM=32 `T=17..32` kernels (`-16.6%` T=32 latency), zero-copy draft FFN (`-5 × 359 KB` memcpy/round), native `IQ3_XXS`/`Q2_K` GPU embeddings.
 5. **Opt-In Experimental Flags (Demoted After 60-Prompt Held-Out Audit):** `GLIMMER_TREE_GAMMA`, `GLIMMER_TREE_RHO`, `GLIMMER_DEV_SUFFIX=1` (zero-VRAM 6-gram hash index aliased into unused `w.taps` tail).
 
-## Suggested Upstream PR Breakdown for `Niko1221/Strata`
-1. **PR #1 (SM120a Kernels):** `Raw-592` staging + `<2,4>` T=32 BM=32 + `can_wide32/64` fix + draft zero-copy FFN + native `IQ3_XXS`/`Q2_K` GPU embed.
-2. **PR #2 (Tree-16 in `cond_loop`):** `k_dflash_selector_tree16` + bit-exact tree-masked `k_gqa16_splitk_tc` + `k_cond_verify_and_publish_tree16` + in-place `k_compact_tree_kv/taps`.
-3. **PR #3 (Defensive Fixes & Opt-In DevSuffix):** Q4_1 `t_dep` fix, fail-closed `tree_mode`, EOS pruning, opt-in zero-VRAM `DevSuffixState`.
+## Live Upstream PR Series on `Niko1221/Strata`
+All standalone optimizations (`<= 600` lines each, zero env vars, cleanroom-verified, ABBA-benchmarked on RTX 5070 Ti):
+1. **[#11241](https://github.com/Niko1221/Strata/pull/11241)** (`126 lines`, 2 files) — Zero-copy GPU embedding gather for `IQ3_XXS` and `Q2_K` (`+5.79%` decode, `+1.36%` prefill, unlocks `cond_loop` on raw `ora.gguf`, 4/4 bit-exact).
+2. **[#11258](https://github.com/Niko1221/Strata/pull/11258)** (`224 lines`, 3 files) — Segmented FP16 KV prefill staging beyond the 160 MiB tile pool (`+8.64%` 190K prefill, `-7.69 s`, `memcmp == 0` bit-exact).
+3. **[#11262](https://github.com/Niko1221/Strata/pull/11262)** (`16 lines`, 1 file) — Raise `SuffixDrafter` `can_wide32/64` minimum thresholds above `T=16`/`T=32` (`+1.53%` host-selector decode, 4/4 bit-exact).
+4. **[#11264](https://github.com/Niko1221/Strata/pull/11264)** (`192 lines`, 1 file) — Zero-persistent-register `Raw-592 cp.async.ca` IQ activation staging (`+2.60%` / `-0.76 ms/r` on `unc`, `+4.53%` / `-1.24 ms/r` on `ora`, 4/4 bit-exact).
+5. **[Issue #11265](https://github.com/Niko1221/Strata/issues/11265)** — Scope proposal for **Tree-16 in `cond_loop`** (`+25–26%` held-out 60-prompt decode) and **SM120a PDL `SiblingScope` + IQ codeword-ownership kernels**.
 
 ## Technical Report & Reproduction
+- Compiled 5-page paper (PDF): [paper.pdf](paper.pdf)
 - Full Technical Report: [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md)
 - arXiv-ready LaTeX: [paper.tex](paper.tex)
 - Benchmark scripts: [bench_pub_ladder.py](benchmarks/bench_pub_ladder.py), [bench_pub_standard60.py](benchmarks/bench_pub_standard60.py), [bench_pub_longctx.py](benchmarks/bench_pub_longctx.py)
