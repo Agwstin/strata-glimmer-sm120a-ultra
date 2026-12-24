@@ -1,0 +1,176 @@
+{
+  "parity": {
+    "t07_k40_p95": {
+      "ar_tok_s": 64.52,
+      "eg_tok_s": 193.69,
+      "tr_chain_tok_s": 196.06,
+      "tr_tok_s": 228.82,
+      "tr_vram_gib": 11.93,
+      "tr_cond_loop": [
+        "[glimmer] cond_loop ready (mode=greedy, pdl=1, tree16=1, tau0=1.75, tau=1.75, gamma=1.000, rho=1.000, dev_suf=0)",
+        "[glimmer] cond_loop ready (mode=stoch_ze, pdl=1, tree16=1, tau0=1.75, tau=1.75, gamma=1.000, rho=1.000, dev_suf=0)"
+      ],
+      "diffs_ar_vs_tree16": {
+        "math": 6,
+        "python": 65,
+        "explain": 47,
+        "refactor": 25
+      },
+      "diffs_eager_vs_tree16": {
+        "math": -1,
+        "python": 65,
+        "explain": 47,
+        "refactor": -1
+      },
+      "diffs_condchain_vs_tree16": {
+        "math": -1,
+        "python": 65,
+        "explain": 47,
+        "refactor": -1
+      },
+      "tr_rep_same": {
+        "math": true,
+        "python": true,
+        "explain": true,
+        "refactor": true
+      }
+    },
+    "t08_k0_p90": {
+      "ar_tok_s": 48.27,
+      "eg_tok_s": 130.81,
+      "tr_chain_tok_s": 133.97,
+      "tr_tok_s": 183.95,
+      "tr_vram_gib": 11.93,
+      "tr_cond_loop": [
+        "[glimmer] cond_loop ready (mode=greedy, pdl=1, tree16=1, tau0=1.75, tau=1.75, gamma=1.000, rho=1.000, dev_suf=0)",
+        "[glimmer] cond_loop ready (mode=stoch_ze, pdl=1, tree16=1, tau0=1.75, tau=1.75, gamma=1.000, rho=1.000, dev_suf=0)"
+      ],
+      "diffs_ar_vs_tree16": {
+        "math": -1,
+        "python": 50,
+        "explain": 78,
+        "refactor": 47
+      },
+      "diffs_eager_vs_tree16": {
+        "math": 46,
+        "python": 50,
+        "explain": 130,
+        "refactor": 34
+      },
+      "diffs_condchain_vs_tree16": {
+        "math": 46,
+        "python": 50,
+        "explain": 130,
+        "refactor": 34
+      },
+      "tr_rep_same": {
+        "math": true,
+        "python": true,
+        "explain": true,
+        "refactor": true
+      }
+    }
+  },
+  "speed": {
+    "unc": {
+      "T6": {
+        "leviathan_tok_s": 224.63,
+        "leviathan_ms": 23.803,
+        "leviathan_emit": 5.365,
+        "eager_ze_tok_s": 204.63,
+        "eager_ze_ms": 23.837,
+        "eager_ze_emit": 4.864,
+        "tree16_ze_tok_s": 247.52,
+        "tree16_ze_ms": 24.356,
+        "tree16_ze_emit": 6.037,
+        "vs_leviathan_pct": 10.19,
+        "vs_eager_ze_pct": 20.96,
+        "vram_gib": 11.93
+      },
+      "T7": {
+        "leviathan_tok_s": 203.5,
+        "leviathan_ms": 23.84,
+        "leviathan_emit": 4.851,
+        "eager_ze_tok_s": 204.44,
+        "eager_ze_ms": 23.847,
+        "eager_ze_emit": 4.886,
+        "tree16_ze_tok_s": 242.19,
+        "tree16_ze_ms": 23.663,
+        "tree16_ze_emit": 5.717,
+        "vs_leviathan_pct": 19.01,
+        "vs_eager_ze_pct": 18.47,
+        "vram_gib": 11.93
+      },
+      "T8": {
+        "leviathan_tok_s": 232.44,
+        "leviathan_ms": 23.692,
+        "leviathan_emit": 5.47,
+        "eager_ze_tok_s": 210.84,
+        "eager_ze_ms": 23.818,
+        "eager_ze_emit": 5.006,
+        "tree16_ze_tok_s": 245.77,
+        "tree16_ze_ms": 23.643,
+        "tree16_ze_emit": 5.791,
+        "vs_leviathan_pct": 5.73,
+        "vs_eager_ze_pct": 16.57,
+        "vram_gib": 11.93
+      }
+    },
+    "ora": {
+      "T6": {
+        "leviathan_tok_s": 209.77,
+        "leviathan_ms": 23.554,
+        "leviathan_emit": 4.942,
+        "eager_ze_tok_s": 226.23,
+        "eager_ze_ms": 23.422,
+        "eager_ze_emit": 5.287,
+        "tree16_ze_tok_s": 250.13,
+        "tree16_ze_ms": 23.645,
+        "tree16_ze_emit": 5.915,
+        "vs_leviathan_pct": 19.24,
+        "vs_eager_ze_pct": 10.56,
+        "vram_gib": 11.95
+      },
+      "T7": {
+        "leviathan_tok_s": 218.42,
+        "leviathan_ms": 23.523,
+        "leviathan_emit": 5.141,
+        "eager_ze_tok_s": 213.38,
+        "eager_ze_ms": 23.461,
+        "eager_ze_emit": 5.019,
+        "tree16_ze_tok_s": 250.27,
+        "tree16_ze_ms": 23.664,
+        "tree16_ze_emit": 5.918,
+        "vs_leviathan_pct": 14.58,
+        "vs_eager_ze_pct": 17.29,
+        "vram_gib": 11.95
+      },
+      "T8": {
+        "leviathan_tok_s": 229.48,
+        "leviathan_ms": 23.276,
+        "leviathan_emit": 5.302,
+        "eager_ze_tok_s": 212.94,
+        "eager_ze_ms": 23.487,
+        "eager_ze_emit": 5.013,
+        "tree16_ze_tok_s": 262.64,
+        "tree16_ze_ms": 23.248,
+        "tree16_ze_emit": 6.101,
+        "vs_leviathan_pct": 14.45,
+        "vs_eager_ze_pct": 23.34,
+        "vram_gib": 11.95
+      }
+    }
+  },
+  "greedy_check": {
+    "v4_tok_s": 244.59,
+    "v5_tok_s": 244.29,
+    "v4_vram": 11.93,
+    "v5_vram": 11.93,
+    "parity": {
+      "math": true,
+      "python": true,
+      "explain": true,
+      "refactor": true
+    }
+  }
+}

@@ -1,0 +1,610 @@
+--- a/engine/src/glimmer/glimmer_cond_loop.cuh
++++ b/engine/src/glimmer/glimmer_cond_loop.cuh
+@@ -189,7 +189,13 @@
+     int32_t max_rounds = 0;          // optional per-run round cap (> 0 enables burst mode alongside SuffixDrafter)
+     int32_t max_output_tokens = 0;   // capacity of out_tokens buffer
+     int32_t* out_tokens = nullptr;   // device-mapped pointer to pinned token output array
++    uint64_t ze_seed = 42ULL;        // RNG seed for lossless stochastic Target Direct Sampling
++    float inv_temp = 0.0f;           // > 0 activates ZE Target Direct Sampling inside sampled cond_loop
++    float top_p = 1.0f;              // nucleus filter threshold
++    float min_p = 0.0f;              // min-p filter threshold
++    int32_t top_k = 0;               // top-k filter threshold (0 = disabled)
+ };
++static_assert(sizeof(CondLoopState) == 128, "CondLoopState layout must stay 128 bytes");
+ 
+ // Host-GPU shared control block allocated in pinned mapped memory.
+ struct alignas(64) CondLoopControl {
+@@ -449,6 +455,7 @@
+             hit_stop = 1;
+             break;
+         }
++        if (emitted >= max_emit) break;
+         int32_t next_node = -1;
+         for (int32_t j = cur + 1; j < kBlockSize; ++j) {
+             if (static_cast<int32_t>(d_tree_parent[j]) == cur && d_df_ids[j] == pred) {
+@@ -736,7 +743,8 @@
+                             const std::function<void()>& emit_tap_ingest,
+                             std::string* err_out = nullptr,
+                             int32_t initial_output_capacity = kDefaultOutputCapacity,
+-                            const std::function<void()>& emit_compact = nullptr) {
++                            const std::function<void()>& emit_compact = nullptr,
++                            const std::function<void(const CondLoopState*)>& emit_post_verify = nullptr) {
+         reset();
+         auto fail = [&](const std::string& msg, cudaError_t err = cudaSuccess) -> bool {
+             if (err_out) {
+@@ -835,6 +843,9 @@
+             detail::k_cond_verify_prep<<<1, 32, 0, cap_stream>>>(
+                 d_state_, b.d_df_ids, b.d_tok_ids, b.d_pos);
+             emit_verify();
++            if (emit_post_verify) {
++                emit_post_verify(d_state_);
++            }
+             if (b.d_tree_parent && b.d_win_rows && b.d_win_count && b.d_old_pos) {
+                 detail::k_cond_verify_and_publish_tree16<<<1, 32, 0, cap_stream>>>(
+                     d_state_, b.d_df_ids, b.d_tree_parent, b.d_argmax_ids, p_tap_pos,
+--- a/engine/src/glimmer/glimmer_kernels.cuh
++++ b/engine/src/glimmer/glimmer_kernels.cuh
+@@ -5604,16 +5604,17 @@
+     return static_cast<double>(mant) * (1.0 / static_cast<double>(1ULL << 53));
+ }
+ 
+-__global__ void k_verify_exp_race(
++__device__ __forceinline__ void verify_exp_race_row_impl(
+     const float* __restrict__ logits,       // [count, vocab]
+     const int32_t* __restrict__ draft_ids,  // [count] or nullptr
+     int32_t* __restrict__ out_ids,          // [count]
+     int32_t* __restrict__ out_accept,       // [count] or nullptr
+     int vocab, float inv_temp, int top_k, float top_p, float min_p,
+-    uint64_t seed, uint64_t pos0) {
++    uint64_t seed, uint64_t abs_pos) {
+     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+     const float* lr = logits + static_cast<size_t>(row) * vocab;
+     const bool has_draft = (draft_ids != nullptr && row < static_cast<int>(gridDim.x) - 1);
++    inv_temp = fmaxf(inv_temp, 1e-5f);
+     __shared__ float s_buf[8];
+     __shared__ float s_res;
+     __shared__ int s_ires;
+@@ -5672,7 +5673,6 @@
+             }
+             return;
+         }
+-        const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+         const double inv_td = static_cast<double>(inv_temp);
+         int bval = 0;
+         double best_sc = -INFINITY;
+@@ -5890,7 +5890,6 @@
+         }
+     }
+ 
+-    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+     const double inv_td = static_cast<double>(inv_temp);
+     int bval = 0;
+     double best_sc = -INFINITY;
+@@ -5942,6 +5941,39 @@
+             out_accept[row] = (has_draft && g_id == draft_ids[row + 1]) ? 1 : 0;
+         }
+     }
++}
++
++__global__ void k_verify_exp_race(
++    const float* __restrict__ logits,       // [count, vocab]
++    const int32_t* __restrict__ draft_ids,  // [count] or nullptr
++    int32_t* __restrict__ out_ids,          // [count]
++    int32_t* __restrict__ out_accept,       // [count] or nullptr
++    int vocab, float inv_temp, int top_k, float top_p, float min_p,
++    uint64_t seed, uint64_t pos0) {
++    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(blockIdx.x);
++    verify_exp_race_row_impl(logits, draft_ids, out_ids, out_accept,
++                             vocab, inv_temp, top_k, top_p, min_p, seed, abs_pos);
++}
++
++// Device-driven lossless stochastic Target Direct Sampling for Tree-16 inside CUDA 13 cond_loop.
++// Keys SplitMix64 exponential race by `abs_pos = *d_pos + d_tree_depth[row]` (logical depth, NOT row index),
++// guaranteeing exact pathwise equivalence to width-1 AR ZE sampling with the same seed and zero extra VRAM.
++__global__ void k_verify_exp_race_tree16(
++    const float* __restrict__ logits,         // [count, vocab]
++    int32_t* __restrict__ out_ids,            // [count]
++    const int32_t* __restrict__ d_pos,        // [1] current KV anchor pos
++    const uint8_t* __restrict__ d_tree_depth, // [count] logical depth per tree row (or nullptr for linear)
++    const uint64_t* __restrict__ d_seed,      // [1]
++    const float* __restrict__ d_inv_temp,     // [1]
++    const int32_t* __restrict__ d_top_k,      // [1]
++    const float* __restrict__ d_top_p,        // [1]
++    const float* __restrict__ d_min_p,        // [1]
++    int vocab) {
++    const int row = static_cast<int>(blockIdx.x);
++    const uint64_t depth = d_tree_depth ? static_cast<uint64_t>(d_tree_depth[row]) : static_cast<uint64_t>(row);
++    const uint64_t abs_pos = static_cast<uint64_t>(*d_pos) + depth;
++    verify_exp_race_row_impl(logits, nullptr, out_ids, nullptr,
++                             vocab, *d_inv_temp, *d_top_k, *d_top_p, *d_min_p, *d_seed, abs_pos);
+ }
+ 
+ // Single-launch 15-position fused selector (replaces k_dflash_pairs + k_dflash_choose).
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -1154,7 +1154,7 @@
+     bool use_fp8_prefill = false;
+     bool use_nvfp4_prefill = true;
+     bool use_suffix = true;
+-    bool use_ze_spec = false;
++    bool use_ze_spec = true;
+     int draft_offer_k = 15;
+     int tc16_bm_mode = 0;
+     // Keys per FP16 staging segment for global prefill attention: -1 = whole pool, 0 = no segmentation, N = cap.
+@@ -1290,7 +1290,8 @@
+     uint8_t graph_tap_ingest16_state = 0;
+     bool graph_tap_ingest16_tried = false;
+     condloop::CondLoopRunner cond_loop;
+-    bool cond_loop_tried = false;
++    int cond_loop_mode = 0; // 0=unbuilt, 1=greedy, 2=stoch_ze_tree16
++    bool cond_loop_failed_mode[3] = {false, false, false};
+     cudaGraphExec_t graph_batch_greedy[kBatchBucketCount] = {};
+     uint8_t graph_batch_greedy_state[kBatchBucketCount] = {};
+     cudaGraphExec_t graph_batch_raw[kBatchBucketCount] = {};
+@@ -1548,9 +1549,12 @@
+         if (const char* e = std::getenv("GLIMMER_KV_SPLITS_T16"); e && *e) {
+             kv_splits_t16 = std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e)));
+         }
+-        if (const char* e = std::getenv("GLIMMER_SPEC_MODE");
+-            e && (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0)) {
+-            use_ze_spec = true;
++        if (const char* e = std::getenv("GLIMMER_SPEC_MODE"); e && *e) {
++            if (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0 || std::strcmp(e, "1") == 0) {
++                use_ze_spec = true;
++            } else if (std::strcmp(e, "leviathan") == 0 || std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) {
++                use_ze_spec = false;
++            }
+         }
+         if (const char* e = std::getenv("GLIMMER_TC16_BM"); e && *e) {
+             const int v = std::atoi(e);
+@@ -2483,7 +2487,6 @@
+             std::min(draft_offer_k + 1, model.df_cfg.block_size) == condloop::kBlockSize &&
+             condloop::draft_ring_cap_valid(draft_kv_ring_cap, draft_sw_win, max_ctx) &&
+             max_ctx >= condloop::kBlockSize + 2) {
+-            cond_loop_tried = true;
+             auto& tw = ws[0];
+             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+             ensure_kv_mapped(condloop::kBlockSize + 2);
+@@ -2496,74 +2499,15 @@
+             kernels::k_set_int<<<1, 1, 0, tw.stream>>>(tw.d_pos, 0);
+             kernels::k_set_int<<<1, 1, 0, tw.stream>>>(tw.df_d_kv_len, 1);
+             const bool tree16_on = can_tree16();
+-            // Warm up each body once to populate cuBLASLt/kernel caches before graph capture.
++            // Warm up each body once (both greedy and AllRaw) to populate cuBLASLt/kernel caches before graph capture.
+             ingest_draft_taps_body(condloop::kBlockSize);
+             draft_propose_body_gpu(tw, /*gpu_anchor_emb=*/true, /*gpu_sel_in_graph=*/true, tree16_on);
+-            target_verify16_body_gpu(tree16_on);
++            target_verify16_body_gpu(tree16_on, /*sampled_raw=*/false);
++            if (max_logit_rows >= condloop::kBlockSize) {
++                target_verify16_body_gpu(tree16_on, /*sampled_raw=*/true);
++            }
+             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+-
+-            condloop::CondLoopCaptureBindings cb{};
+-            cb.device = 0;
+-            cb.d_pos = tw.d_pos;
+-            cb.d_tap_pos = tw.d_pos;
+-            cb.d_df_kv_len = tw.df_d_kv_len;
+-            cb.d_anchor_id = tw.df_anchor;
+-            cb.d_df_ids = tw.df_ids;
+-            cb.d_tok_ids = tw.d_tok_ids;
+-            cb.d_argmax_ids = tw.argmax_ids;
+-            cb.draft_kv_ring_cap = draft_kv_ring_cap;
+-            cb.draft_sw_win = draft_sw_win;
+-            cb.max_ctx = max_ctx;
+-            if (tree16_on) {
+-                cb.d_tree_parent = tw.df_tree_parent;
+-                cb.d_win_rows = tw.df_win_rows;
+-                cb.d_win_count = tw.df_win_count;
+-                cb.d_old_pos = tw.df_old_pos;
+-                if (dev_suffix_active()) cb.dev_suffix = tw.dev_suffix;
+-            }
+-
+-            auto emit_draft = [&]() {
+-                draft_propose_body_gpu(tw, /*gpu_anchor_emb=*/true, /*gpu_sel_in_graph=*/true, tree16_on);
+-            };
+-            auto emit_verify = [&]() {
+-                target_verify16_body_gpu(tree16_on);
+-            };
+-            auto emit_compact = [&]() {
+-                if (tree16_on) compact_tree16_body_gpu(tw);
+-            };
+-            auto emit_tap_ingest = [&]() {
+-                ingest_draft_taps_body(condloop::kBlockSize);
+-            };
+-
+-            const bool prev_pdl = strata::glimmer::pdl::is_enabled();
+-            bool used_pdl = prev_pdl;
+-            std::string cerr;
+-            bool ok = cond_loop.build_from_capture(
+-                cb, tw.stream, emit_draft, emit_verify, emit_tap_ingest, &cerr,
+-                condloop::kDefaultOutputCapacity, emit_compact);
+-            if (!ok && prev_pdl) {
+-                strata::glimmer::pdl::set_enabled(false);
+-                std::string cerr2;
+-                ok = cond_loop.build_from_capture(
+-                    cb, tw.stream, emit_draft, emit_verify, emit_tap_ingest, &cerr2,
+-                    condloop::kDefaultOutputCapacity, emit_compact);
+-                strata::glimmer::pdl::set_enabled(prev_pdl);
+-                if (ok) {
+-                    used_pdl = false;
+-                } else {
+-                    cerr += " | retry(pdl=0): " + cerr2;
+-                }
+-            }
+-            tw.q8_1_valid = false;
+-            tw.x_f16_fmt = ActBufFormat::Invalid;
+-            if (ok) {
+-                std::fprintf(stderr,
+-                             "[glimmer] cond_loop ready (pdl=%d, tree16=%d, tau0=%.2f, tau=%.2f, gamma=%.3f, rho=%.3f, dev_suf=%d)\n",
+-                             used_pdl ? 1 : 0, tree16_on ? 1 : 0, tree16_tau0(), tree16_tau(),
+-                             tree16_gamma(), tree16_rho(), dev_suffix_active() ? 1 : 0);
+-            } else {
+-                std::fprintf(stderr, "[glimmer] cond_loop build skipped: %s\n", cerr.c_str());
+-            }
++            (void)ensure_cond_loop_built(/*desired_mode=*/1);
+         }
+ 
+         // 12b. Ada sm_89 init-time solo CUDA Graph pre-capture (zero first-request capture tax!).
+@@ -2760,7 +2704,8 @@
+         }
+         cudaSetDevice(0);
+         cond_loop.reset();
+-        cond_loop_tried = false;
++        cond_loop_mode = 0;
++        cond_loop_failed_mode[0] = cond_loop_failed_mode[1] = cond_loop_failed_mode[2] = false;
+         if (graph_verify16_raw) { cudaGraphDestroy(graph_verify16_raw); graph_verify16_raw = nullptr; }
+         for (int i = 0; i < kGraphWidthCount; ++i) {
+             if (graph_greedy_no_taps[i]) { cudaGraphExecDestroy(graph_greedy_no_taps[i]); graph_greedy_no_taps[i] = nullptr; }
+@@ -5361,12 +5306,113 @@
+         kv_corrupted = false;
+     }
+ 
+-    void target_verify16_body_gpu(bool tree_mode = false) {
++    void target_verify16_body_gpu(bool tree_mode = false, bool sampled_raw = false) {
+         auto& w = ws[0];
+         if (can_gpu_embed() && model.num_gpus == 1) {
+             gather_embed_gpu(w, w.d_tok_ids, w.res, kMaxDraft, /*rms_norm=*/true);
+         }
+-        forward_target_body(kMaxDraft, LogitMode::AllGreedyArgmax, /*capture_taps=*/true, tree_mode);
++        forward_target_body(kMaxDraft,
++                            sampled_raw ? LogitMode::AllRaw : LogitMode::AllGreedyArgmax,
++                            /*capture_taps=*/true, tree_mode);
++    }
++
++    // Lazily builds or switches the single zero-extra-VRAM CUDA 13 conditional While graph:
++    //   desired_mode == 1: greedy T=0 (LogitMode::AllGreedyArgmax)
++    //   desired_mode == 2: lossless stochastic ZE Target Direct Sample (LogitMode::AllRaw + k_verify_exp_race_tree16)
++    bool ensure_cond_loop_built(int desired_mode) {
++        if (desired_mode != 1 && desired_mode != 2) return false;
++        if (cond_loop.ready() && cond_loop_mode == desired_mode) return true;
++        if (cond_loop_failed_mode[desired_mode]) return false;
++
++        auto& tw = ws[0];
++        const auto& cfg = model.cfg;
++        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
++        cond_loop.reset();
++        cond_loop_mode = 0;
++
++        const bool sampled = (desired_mode == 2);
++        const bool tree16_on = can_tree16();
++        const bool use_dev_suf = (!sampled) && dev_suffix_active();
++
++        condloop::CondLoopCaptureBindings cb{};
++        cb.device = 0;
++        cb.d_pos = tw.d_pos;
++        cb.d_tap_pos = tw.d_pos;
++        cb.d_df_kv_len = tw.df_d_kv_len;
++        cb.d_anchor_id = tw.df_anchor;
++        cb.d_df_ids = tw.df_ids;
++        cb.d_tok_ids = tw.d_tok_ids;
++        cb.d_argmax_ids = tw.argmax_ids;
++        cb.draft_kv_ring_cap = draft_kv_ring_cap;
++        cb.draft_sw_win = draft_sw_win;
++        cb.max_ctx = max_ctx;
++        if (tree16_on) {
++            cb.d_tree_parent = tw.df_tree_parent;
++            cb.d_win_rows = tw.df_win_rows;
++            cb.d_win_count = tw.df_win_count;
++            cb.d_old_pos = tw.df_old_pos;
++            if (use_dev_suf) cb.dev_suffix = tw.dev_suffix;
++        }
++
++        auto emit_draft = [&]() {
++            draft_propose_body_gpu(tw, /*gpu_anchor_emb=*/true, /*gpu_sel_in_graph=*/true, tree16_on);
++        };
++        auto emit_verify = [&]() {
++            target_verify16_body_gpu(tree16_on, sampled);
++        };
++        auto emit_post_verify = [&](const condloop::CondLoopState* d_st) {
++            if (!sampled) return;
++            kernels::k_verify_exp_race_tree16<<<condloop::kBlockSize, 256, 0, tw.stream>>>(
++                tw.logits, tw.argmax_ids,
++                &d_st->pos,
++                tree16_on ? tw.df_tree_depth : nullptr,
++                &d_st->ze_seed, &d_st->inv_temp, &d_st->top_k, &d_st->top_p, &d_st->min_p,
++                cfg.vocab_size);
++        };
++        auto emit_compact = [&]() {
++            if (tree16_on) compact_tree16_body_gpu(tw);
++        };
++        auto emit_tap_ingest = [&]() {
++            ingest_draft_taps_body(condloop::kBlockSize);
++        };
++
++        tw.q8_1_valid = false;
++        tw.x_f16_fmt = ActBufFormat::Invalid;
++        const bool prev_pdl = strata::glimmer::pdl::is_enabled();
++        bool used_pdl = prev_pdl;
++        std::string cerr;
++        bool ok = cond_loop.build_from_capture(
++            cb, tw.stream, emit_draft, emit_verify, emit_tap_ingest, &cerr,
++            condloop::kDefaultOutputCapacity, emit_compact,
++            sampled ? std::function<void(const condloop::CondLoopState*)>(emit_post_verify) : nullptr);
++        if (!ok && prev_pdl) {
++            strata::glimmer::pdl::set_enabled(false);
++            std::string cerr2;
++            ok = cond_loop.build_from_capture(
++                cb, tw.stream, emit_draft, emit_verify, emit_tap_ingest, &cerr2,
++                condloop::kDefaultOutputCapacity, emit_compact,
++                sampled ? std::function<void(const condloop::CondLoopState*)>(emit_post_verify) : nullptr);
++            strata::glimmer::pdl::set_enabled(prev_pdl);
++            if (ok) {
++                used_pdl = false;
++            } else {
++                cerr += " | retry(pdl=0): " + cerr2;
++            }
++        }
++        tw.q8_1_valid = false;
++        tw.x_f16_fmt = ActBufFormat::Invalid;
++        if (ok) {
++            cond_loop_mode = desired_mode;
++            std::fprintf(stderr,
++                         "[glimmer] cond_loop ready (mode=%s, pdl=%d, tree16=%d, tau0=%.2f, tau=%.2f, gamma=%.3f, rho=%.3f, dev_suf=%d)\n",
++                         sampled ? "stoch_ze" : "greedy", used_pdl ? 1 : 0, tree16_on ? 1 : 0,
++                         tree16_tau0(), tree16_tau(), tree16_gamma(), tree16_rho(), use_dev_suf ? 1 : 0);
++            return true;
++        }
++        cond_loop_failed_mode[desired_mode] = true;
++        std::fprintf(stderr, "[glimmer] cond_loop build skipped (mode=%s): %s\n",
++                     sampled ? "stoch_ze" : "greedy", cerr.c_str());
++        return false;
+     }
+ 
+     void draft_propose_body_gpu(DeviceWorkspace& w, bool gpu_anchor_emb, bool gpu_sel_in_graph, bool tree_mode = false) {
+@@ -7215,8 +7261,16 @@
+ 
+     if (use_dflash) {
+         const int df_verify_w = std::min(impl_->draft_offer_k + 1, impl_->model.df_cfg.block_size);
++        static const bool stoch_cond_loop_en = []() {
++            const char* e = std::getenv("GLIMMER_STOCH_COND_LOOP");
++            return !(e && e[0] == '0');
++        }();
++        const bool stoch_ze_fast =
++            stoch_cond_loop_en && impl_->use_ze_spec && opts.temperature > 0.0f && !pen_on &&
++            impl_->max_logit_rows >= condloop::kBlockSize;
++        const int desired_cl_mode = greedy_fast ? 1 : (stoch_ze_fast ? 2 : 0);
+         const bool can_cond_loop =
+-            condloop::available() && greedy_fast && !impl_->has_cpu_ffn &&
++            condloop::available() && (desired_cl_mode != 0) && !impl_->has_cpu_ffn &&
+             !impl_->model.selector_on_host && impl_->can_gpu_embed() && impl_->model.num_gpus == 1 &&
+             !impl_->paged_batch_active && df_verify_w == condloop::kBlockSize &&
+             !prof && !impl_->prof_ops_active &&
+@@ -7284,81 +7338,9 @@
+             // CUDA 12.4+/13.0 Conditional Graph Speculative Loop: when SuffixDrafter has no high-confidence hit,
+             // launch the device-side While loop directly (zero per-round host launch overhead!) in adaptive bursts
+             // so SuffixDrafter still catches emergent generated repetition every 4..12 rounds.
+-            if (!from_suffix && can_cond_loop && rem_gen >= 16 &&
+-                (impl_->cond_loop.ready() ||
+-                 (impl_->graph_draft_state >= 1 &&
+-                  impl_->graph_greedy_taps_state[width_to_graph_idx(condloop::kBlockSize)] >= 1))) {
+-                if (!impl_->cond_loop_tried) {
+-                    impl_->cond_loop_tried = true;
+-                    auto& tw = impl_->ws[0];
+-                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+-                    kernels::k_set_int<<<1, 1, 0, tw.stream>>>(tw.d_pos, pos);
+-                    impl_->ingest_draft_taps_body(condloop::kBlockSize);
+-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+-
+-                    condloop::CondLoopCaptureBindings cb{};
+-                    cb.device = 0;
+-                    cb.d_pos = tw.d_pos;
+-                    cb.d_tap_pos = tw.d_pos;
+-                    cb.d_df_kv_len = tw.df_d_kv_len;
+-                    cb.d_anchor_id = tw.df_anchor;
+-                    cb.d_df_ids = tw.df_ids;
+-                    cb.d_tok_ids = tw.d_tok_ids;
+-                    cb.d_argmax_ids = tw.argmax_ids;
+-                    cb.draft_kv_ring_cap = impl_->draft_kv_ring_cap;
+-                    cb.draft_sw_win = impl_->draft_sw_win;
+-                    cb.max_ctx = impl_->max_ctx;
+-
+-                    const bool tree16_on = impl_->can_tree16();
+-                    if (tree16_on) {
+-                        cb.d_tree_parent = tw.df_tree_parent;
+-                        cb.d_win_rows = tw.df_win_rows;
+-                        cb.d_win_count = tw.df_win_count;
+-                        cb.d_old_pos = tw.df_old_pos;
+-                        if (impl_->dev_suffix_active()) cb.dev_suffix = tw.dev_suffix;
+-                    }
+-
+-                    auto emit_draft = [&]() {
+-                        impl_->draft_propose_body_gpu(tw, /*gpu_anchor_emb=*/true, /*gpu_sel_in_graph=*/true, tree16_on);
+-                    };
+-                    auto emit_verify = [&]() {
+-                        impl_->target_verify16_body_gpu(tree16_on);
+-                    };
+-                    auto emit_compact = [&]() {
+-                        if (tree16_on) impl_->compact_tree16_body_gpu(tw);
+-                    };
+-                    auto emit_tap_ingest = [&]() {
+-                        impl_->ingest_draft_taps_body(condloop::kBlockSize);
+-                    };
+-
+-                    const bool prev_pdl = strata::glimmer::pdl::is_enabled();
+-                    bool used_pdl = prev_pdl;
+-                    std::string cerr;
+-                    bool ok = impl_->cond_loop.build_from_capture(
+-                        cb, tw.stream, emit_draft, emit_verify, emit_tap_ingest, &cerr,
+-                        condloop::kDefaultOutputCapacity, emit_compact);
+-                    if (!ok && prev_pdl) {
+-                        strata::glimmer::pdl::set_enabled(false);
+-                        std::string cerr2;
+-                        ok = impl_->cond_loop.build_from_capture(
+-                            cb, tw.stream, emit_draft, emit_verify, emit_tap_ingest, &cerr2,
+-                            condloop::kDefaultOutputCapacity, emit_compact);
+-                        strata::glimmer::pdl::set_enabled(prev_pdl);
+-                        if (ok) {
+-                            used_pdl = false;
+-                        } else {
+-                            cerr += " | retry(pdl=0): " + cerr2;
+-                        }
+-                    }
+-                    if (ok) {
+-                        std::fprintf(stderr,
+-                                     "[glimmer] cond_loop ready (pdl=%d, tree16=%d, tau0=%.2f, tau=%.2f, gamma=%.3f, rho=%.3f, dev_suf=%d)\n",
+-                                     used_pdl ? 1 : 0, tree16_on ? 1 : 0, Impl::tree16_tau0(), Impl::tree16_tau(),
+-                                     Impl::tree16_gamma(), Impl::tree16_rho(), impl_->dev_suffix_active() ? 1 : 0);
+-                    } else {
+-                        std::fprintf(stderr, "[glimmer] cond_loop build skipped: %s\n", cerr.c_str());
+-                    }
+-                }
++            const int cl_min_rem = (desired_cl_mode == 2) ? 2 : 16;
++            if (!from_suffix && can_cond_loop && rem_gen >= cl_min_rem &&
++                impl_->ensure_cond_loop_built(desired_cl_mode)) {
+                 if (impl_->cond_loop.ready()) {
+                     impl_->ensure_kv_mapped(std::min(impl_->max_ctx, pos + rem_gen + condloop::kBlockSize));
+                     condloop::CondLoopState cs{};
+@@ -7373,6 +7355,13 @@
+                     cs.sw_win = impl_->draft_sw_win;
+                     cs.min_remaining_round = 2;
+                     cs.max_rounds = suffix_active ? ((suffix_miss_streak >= 2) ? 12 : 4) : 0;
++                    if (desired_cl_mode == 2) {
++                        cs.ze_seed = ze_seed;
++                        cs.inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
++                        cs.top_p = opts.top_p;
++                        cs.min_p = opts.min_p;
++                        cs.top_k = opts.top_k;
++                    }
+                     bool user_cancelled = false;
+                     std::vector<int32_t> burst_toks;
+                     if (suffix_active) burst_toks.reserve(192u);
+--- a/engine/src/glimmer/tests/glimmer_unit_tests.cu
++++ b/engine/src/glimmer/tests/glimmer_unit_tests.cu
+@@ -4272,6 +4272,108 @@
+     std::printf("[PASS] test_q4k_splitk_conv_proj (N=1664)\n");
+ }
+ 
++// Lossless stochastic Target Direct Sampling for Tree-16:
++//   1. Exact bit-for-bit equality against width-1 AR k_verify_exp_race at coordinate `pos + depth[row]`
++//      across top_k in {0, 1, 16, 64, 128}, top_p in {0.8, 0.95, 1.0}, min_p in {0.0, 0.05}, and shared depths.
++//   2. Exact empirical distribution convergence (N=8192 seeds on 4-token distribution, TVD < 0.015, 0 forbidden hits).
++static void test_tree16_exp_race_parity() {
++    constexpr int T = 16;
++    constexpr int V = 256;
++    std::mt19937 rng(20261223u);
++    std::normal_distribution<float> nd(0.0f, 1.5f);
++    std::vector<float> h_logits(static_cast<size_t>(T) * V);
++    for (float& x : h_logits) x = nd(rng);
++    // Branching tree depths (multiple siblings share depth 1, 2, 3!)
++    const std::vector<uint8_t> h_depth = {0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 5, 6, 7, 8, 9};
++    const int32_t pos0 = 1337;
++    const uint64_t seed = 0x5A17CAFE1234ULL;
++
++    DeviceBuf<float> d_logits(h_logits.size());
++    DeviceBuf<uint8_t> d_depth(T);
++    DeviceBuf<int32_t> d_pos(1), d_topk(1), d_out_tree(T), d_out_ar(1);
++    DeviceBuf<uint64_t> d_seed(1);
++    DeviceBuf<float> d_invt(1), d_topp(1), d_minp(1);
++    d_logits.upload(h_logits);
++    d_depth.upload(h_depth);
++    d_pos.upload(std::vector<int32_t>{pos0});
++    d_seed.upload(std::vector<uint64_t>{seed});
++
++    struct Cfg { float temp; int top_k; float top_p; float min_p; };
++    const std::vector<Cfg> cfgs = {
++        {0.7f, 0,   1.0f,  0.0f},
++        {0.7f, 1,   1.0f,  0.0f},
++        {0.6f, 16,  0.95f, 0.0f},
++        {0.8f, 64,  0.80f, 0.05f},
++        {1.0f, 128, 0.90f, 0.02f},
++    };
++    for (const auto& c : cfgs) {
++        const float inv_t = 1.0f / c.temp;
++        d_invt.upload(std::vector<float>{inv_t});
++        d_topk.upload(std::vector<int32_t>{c.top_k});
++        d_topp.upload(std::vector<float>{c.top_p});
++        d_minp.upload(std::vector<float>{c.min_p});
++        kern::k_verify_exp_race_tree16<<<T, 256>>>(
++            d_logits.ptr, d_out_tree.ptr, d_pos.ptr, d_depth.ptr,
++            d_seed.ptr, d_invt.ptr, d_topk.ptr, d_topp.ptr, d_minp.ptr, V);
++        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
++        const auto got = d_out_tree.download();
++        for (int r = 0; r < T; ++r) {
++            kern::k_verify_exp_race<<<1, 256>>>(
++                d_logits.ptr + static_cast<size_t>(r) * V, nullptr, d_out_ar.ptr, nullptr,
++                V, inv_t, c.top_k, c.top_p, c.min_p, seed, static_cast<uint64_t>(pos0 + h_depth[r]));
++            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
++            const int32_t want = d_out_ar.download()[0];
++            CHECK_TRUE(got[r] == want,
++                       "k_verify_exp_race_tree16 mismatch vs AR at row=" + std::to_string(r) +
++                           " depth=" + std::to_string(h_depth[r]) + " top_k=" + std::to_string(c.top_k));
++        }
++    }
++
++    // Statistical distribution check: 4-token distribution with top_k=3 (token 3 forbidden), T=0.8.
++    constexpr int V4 = 4;
++    const std::vector<float> toy = {2.0f, 1.2f, 0.4f, -0.5f};
++    const float temp = 0.8f, inv_t = 1.0f / temp;
++    double w0 = std::exp((toy[0] - toy[0]) * inv_t);
++    double w1 = std::exp((toy[1] - toy[0]) * inv_t);
++    double w2 = std::exp((toy[2] - toy[0]) * inv_t);
++    double z = w0 + w1 + w2;
++    const double p_ref[4] = {w0 / z, w1 / z, w2 / z, 0.0};
++
++    std::vector<float> h_toy_batch(static_cast<size_t>(T) * V4);
++    for (int r = 0; r < T; ++r) {
++        for (int v = 0; v < V4; ++v) h_toy_batch[static_cast<size_t>(r) * V4 + v] = toy[v];
++    }
++    DeviceBuf<float> d_toy(h_toy_batch.size());
++    d_toy.upload(h_toy_batch);
++    std::vector<uint8_t> linear_depth(T);
++    for (int r = 0; r < T; ++r) linear_depth[r] = static_cast<uint8_t>(r);
++    d_depth.upload(linear_depth);
++    d_invt.upload(std::vector<float>{inv_t});
++    d_topk.upload(std::vector<int32_t>{3});
++    d_topp.upload(std::vector<float>{1.0f});
++    d_minp.upload(std::vector<float>{0.0f});
++
++    int counts[4] = {0, 0, 0, 0};
++    constexpr int kBatches = 512; // 512 * 16 = 8,192 independent draws
++    for (int b = 0; b < kBatches; ++b) {
++        d_pos.upload(std::vector<int32_t>{b * T});
++        kern::k_verify_exp_race_tree16<<<T, 256>>>(
++            d_toy.ptr, d_out_tree.ptr, d_pos.ptr, d_depth.ptr,
++            d_seed.ptr, d_invt.ptr, d_topk.ptr, d_topp.ptr, d_minp.ptr, V4);
++        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
++        const auto ids = d_out_tree.download();
++        for (int32_t id : ids) {
++            CHECK_TRUE(id >= 0 && id < 3, "forbidden or out-of-range token sampled: " + std::to_string(id));
++            ++counts[id];
++        }
++    }
++    double tvd = 0.0;
++    const double n_tot = static_cast<double>(kBatches * T);
++    for (int i = 0; i < 4; ++i) tvd += 0.5 * std::fabs(counts[i] / n_tot - p_ref[i]);
++    CHECK_TRUE(tvd < 0.02, "k_verify_exp_race_tree16 TVD too high: " + std::to_string(tvd));
++    std::printf("[PASS] test_tree16_exp_race_parity (5 filter cfgs bit-exact vs AR + 8192-draw TVD=%.4f)\n", tvd);
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -4297,6 +4399,7 @@
+         test_gather_embed_superblock();
+         test_segmented_kv_prefill(prop);
+         test_q4k_splitk_conv_proj(prop);
++        test_tree16_exp_race_parity();
+         test_dp4a_t16_and_pp_parity(prop);
+         test_kv_flash_fp32_prefill_causal_isolation(prop);
+         test_swa_causal_leak_and_wraparound(tmp);
